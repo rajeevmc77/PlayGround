@@ -1,65 +1,118 @@
 # Directory MCP server - design
 
-Date: 2026-12-21. Size: a small project (one new package, one script, tests).
+Date: 2026-12-21 (revised the same day: was a local stdio server with its own `--login`; now an
+HTTPS MCP server with its own OAuth authorization server, reading `/api/users`). Size: a project.
 
 ## Intent
-Let Claude answer questions about the `aot-technologies.com` Workspace directory - the same
-people the web app's `/users` page lists (name, emails, addresses, photo URL) - without opening
-the web app. Claude reaches it through an MCP server that signs in to Google with OAuth.
+Let Claude answer questions about the `aot-technologies.com` Workspace directory - the people
+`/users` lists (name, emails, addresses, photo URL), all of them or only active accounts -
+through an MCP server Claude connects to over HTTPS and signs in to with standard MCP OAuth
+(`/.well-known/` discovery). Claude never talks to Google and never holds a Google token: it
+talks only to the MCP server, which signs the user in with Google behind its own OAuth server
+and reads the directory through the web app's `GET /api/users`.
 
 ## Goals
-- A local MCP server Claude Code / Claude Desktop starts over stdio.
-- Google OAuth sign-in done once (`--login`), token cached and refreshed automatically.
-- Same data and same source order as `/users`: People API first, Admin SDK as fallback.
-- Tools to list, search and look up directory users.
+- An MCP server over Streamable HTTP at `https://localhost:8443/mcp`, TLS from a local
+  certificate (mkcert).
+- Its own OAuth 2.1 authorization server, discovered through
+  `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, with
+  dynamic client registration, PKCE, token refresh and revocation - so `claude mcp add` plus a
+  browser sign-in is all the client setup.
+- Sign-in delegated to Google: the MCP server's `/authorize` sends the user to Google, Google
+  returns to the MCP server, and the MCP server issues its own tokens tied to that Google sign-in.
+- Data only through `GET /api/users` (with `?active_only=true` when asked), called with the
+  signed-in user's Google access token as `Authorization: Bearer`.
+- Tools: list, search and look up directory users, each able to ask for active accounts only.
 
 ## Non-goals
-- Gmail messages, Drive folders or the fuzzy-match audits (directory users only).
-- Hosting it remotely, or MCP's own OAuth flow (option B, rejected below).
-- Any write to Google: read-only scopes only.
+- claude.ai web connectors or other machines: a local certificate is trusted only on this Mac.
+- Persisting MCP sessions across MCP-server restarts (see Calls).
+- Gmail, Drive folders, the fuzzy-match audits; any write to Google.
 
 ## Anti-goals
-- Hanging a tool call on a browser sign-in nobody sees: an unsigned server answers
-  "run --login first" instead.
-- Committing credentials or tokens.
+- A Google token reaching Claude, or an MCP token being usable against Google.
+- Anyone outside `aot-technologies.com` getting a token.
+- Committing certificates, keys, client secrets or tokens.
 
 ## Approaches
-- **A. Local stdio server with its own Google sign-in - picked.** Simplest, works on this Mac
-  in Claude Code/Desktop; needs a Desktop-app OAuth client.
-- B. Remote HTTP server acting as an OAuth proxy to Google - ~3x the code plus HTTPS hosting;
-  only worth it for claude.ai or teammates. Rejected.
-- C. MCP server calling the running web app - the web app only works with a browser session
-  cookie. Rejected.
+- A. Resource server only, Google as the authorization server (Claude Code signs in with Google
+  directly). Less code, but Claude would hold a Google token, and Google is not a standard MCP
+  authorization server (no dynamic registration). Rejected by the user.
+- **B. The MCP server is its own OAuth authorization server, proxying sign-in to Google -
+  picked.** Standard MCP OAuth for any client; Google stays behind the server. Costs the most
+  code: the `mcp` SDK serves the endpoints and metadata, and this project writes the provider.
+- C. stdio server with a cached token (the first design). No `/.well-known/`, no HTTPS; superseded.
 
 ## Design
-- Package `src/directory_mcp/` (Clean Architecture split):
-  - `domain/` - the `DirectoryUser` record (name, emails, addresses, photo), the mapping from
-    People API persons and Admin SDK users, address formatting, and search. Pure functions.
-  - `google/` - fetchers for People API and Admin SDK (paginated) behind a small interface,
-    the fallback order, and the OAuth credential store (load/refresh/save token, login flow).
-  - `server.py` - the FastMCP server: tools wired to an injected directory reader.
-- Script `src/directory_mcp_server.py`: no args = run the stdio server; `--login` = open the
-  browser sign-in and save the token.
-- Tools:
-  - `list_directory_users()` - every user, plus which API served them.
-  - `search_directory_users(query, limit=50)` - case-insensitive substring match on name,
-    emails and addresses.
-  - `get_directory_user(email)` - one user by any of their emails, or a clear "not found".
-- Fetched users are cached in memory for 10 minutes (one directory pull serves a burst of
-  questions); each tool takes `refresh=True` to bypass the cache.
-- Files (project root, git-ignored): `directory_mcp_credentials.json` (Desktop-app OAuth client
-  the user creates in Google Cloud Console), `directory_mcp_token.json` (cached token).
-- Scopes: `directory.readonly`, `admin.directory.user.readonly`.
-- Errors as tool errors with plain messages: not signed in, token revoked, both APIs denied
-  (with each API's reason).
-- Registered with `claude mcp add` pointing at the main checkout's venv python and script.
+
+### Pieces
+- **Web app `app.py`, changed:** `session_credentials` also accepts `Authorization: Bearer
+  <token>` and turns it into Google `Credentials(token=...)`; the session cookie still works and
+  wins when both are present. Google itself rejects a bad or expired token, which `/api/users`
+  already reports as 403. No other change.
+- **MCP server, new package `src/directory_mcp/`:**
+  - `domain/` - user search and lookup by email over `/api/users` users (pure).
+  - `directory_api.py` - async client for `GET {APP_BASE_URL}/api/users[?active_only=true]`
+    with a Bearer token, mapping 401/403/connection errors to typed errors.
+  - `oauth/` - the `OAuthAuthorizationServerProvider` implementation, its in-memory store
+    (clients, pending authorizations, auth codes, access/refresh tokens), and a small Google
+    client (build the Google authorize URL, exchange Google's code, refresh a Google token,
+    check the signed-in email's domain).
+  - `server.py` - `MCPServer` wired with the provider and `AuthSettings`, the Google callback
+    route, and the three tools.
+- **Script `src/directory_mcp_server.py`** - runs it with uvicorn and the mkcert certificate.
+
+### Sign-in flow
+1. Claude calls `/mcp` without a token → 401 with `WWW-Authenticate` pointing at
+   `/.well-known/oauth-protected-resource`, which names the server itself as authorization server.
+2. Claude registers (`/register`), then opens `/authorize` (PKCE S256) in the browser.
+3. `authorize()` remembers the request under a random `state` and redirects to Google
+   (`hd=aot-technologies.com`, `access_type=offline`, `prompt=consent`, scopes `openid email`,
+   `directory.readonly`, `admin.directory.user.readonly`).
+4. Google returns to `https://localhost:8443/oauth/google/callback`; the server exchanges the
+   code, refuses a signed-in email outside `aot-technologies.com`, stores the Google tokens
+   against a new authorization code, and redirects to Claude's `redirect_uri` with `code` and
+   the client's `state`.
+5. Claude exchanges the code at `/token` → MCP access token (1 hour) + refresh token; refresh
+   rotates both. Every token is random, at least 256 bits.
+6. On a tool call the server finds the Google tokens behind the MCP access token, refreshes the
+   Google access token if it has expired, and calls `/api/users` with it.
+
+### Tools
+- `list_directory_users(active_only: bool = False)` → `{source, active_only, count, users}`.
+- `search_directory_users(query: str, active_only: bool = False, limit: int = 50)` -
+  case-insensitive match on name, emails and addresses; blank query or `limit < 1` is an error.
+- `get_directory_user(email: str, active_only: bool = False)` - one user by any of their emails
+  (case-insensitive), or "No directory user with email …".
+- Errors as tool errors in plain words: web app not reachable at `APP_BASE_URL` ("start it with
+  `source start.sh`"); `/api/users` 403 (with its reasons, e.g. active-only needs Admin SDK
+  access); Google sign-in revoked (sign in again from Claude's `/mcp`).
+
+### Configuration and files
+- Environment (or `.env`): `DIRECTORY_MCP_PUBLIC_URL` (default `https://localhost:8443`),
+  `APP_BASE_URL` (default `http://localhost:8000`).
+- Google OAuth client: the existing Web client in `credentials.json`, with one more authorized
+  redirect URI added in Google Cloud Console: `https://localhost:8443/oauth/google/callback`.
+- Certificate: `certs/localhost.pem` and `certs/localhost-key.pem` from
+  `mkcert localhost 127.0.0.1` (folder git-ignored).
+- New dependency: `mcp==2.4.0`; `httpx` (already present) for the async calls.
+
+### Client setup (Claude Code, this Mac)
+- `brew install mkcert && mkcert -install` (adds a local CA to the trust store - the user runs it).
+- Claude Code is a Node app and does not read the macOS keychain: start it with
+  `NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"`.
+- `claude mcp add --transport http aot-directory https://localhost:8443/mcp`, then sign in from
+  `/mcp`.
 
 ## Calls made by Claude (check these)
-- `app.py` is left untouched: it is legacy and exempt from the checklist, so the directory
-  mapping is re-implemented (tested) in the new package rather than moved out of `app.py`.
-  The two copies may drift; `app.py` can be pointed at the new module later.
-- 10-minute in-memory cache; search limit 50.
-- `mcp` (already installed, 2.4.0) is added to `requirements.txt`.
+- MCP clients, codes and tokens live in memory: restarting the MCP server means signing in
+  again from Claude. Persisting Google refresh tokens to disk was judged not worth the risk here.
+- No directory cache in the MCP server: each tool call is one `/api/users` call.
+- Search and email lookup run in the MCP server over `/api/users`'s result, so `/api/users`
+  needs no new parameters.
+- Session cookie wins over a Bearer header on `/api/users`.
+- Port 8443 (8001 is the TOC viewer, 8000 the web app).
 
 ## Left to the builder
-Module and test file names inside the package; exact error wording.
+Module and test names inside the package; exact error wording; how the in-memory store expires
+stale pending authorizations (a 10-minute limit is fine).
