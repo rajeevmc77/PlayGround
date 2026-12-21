@@ -13,6 +13,8 @@ select = ["E", "F", "I", "UP", "B"]
 # PdfLocation / WebLocation's box corners x0..y1 are read as row["pdf_location"]["x0"] etc. from
 # the report's asdict() rows, never as attributes.
 # pytest reads a test module's `pytestmark` by name.
+# FastAPI calls app.py's route handlers through their @app.get decorators.
+ignore_decorators = ["@app.get"]
 ignore_names = [
     "pytestmark",
     "do_GET",
