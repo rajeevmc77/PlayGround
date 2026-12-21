@@ -37,20 +37,21 @@ Never set that in production — serve over HTTPS and remove it.
 """
 
 import difflib
-import html
 import os
 import re
+from typing import Annotated
 
 os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
-from starlette.middleware.sessions import SessionMiddleware
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from starlette.middleware.sessions import SessionMiddleware
 
 CLIENT_SECRETS_FILE = "credentials.json"
 REDIRECT_URI = "http://localhost:8000/auth/callback"
@@ -75,6 +76,8 @@ if not SESSION_SECRET:
 
 app = FastAPI(title="AOT Directory Listing")
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET)
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def build_flow(state: str | None = None) -> Flow:
@@ -98,6 +101,15 @@ def creds_to_session(creds: Credentials) -> dict:
 
 def creds_from_session(data: dict) -> Credentials:
     return Credentials(**data)
+
+
+def session_credentials(request: Request) -> Credentials | None:
+    """The signed-in browser user's Google credentials, or None when not signed in."""
+    data = request.session.get("credentials")
+    return creds_from_session(data) if data else None
+
+
+SessionCredentials = Annotated[Credentials | None, Depends(session_credentials)]
 
 
 def fetch_people_api(creds: Credentials):
@@ -146,14 +158,26 @@ def primary_photo_url(person: dict) -> str | None:
 def format_person_address(addr: dict) -> str:
     if addr.get("formattedValue"):
         return addr["formattedValue"]
-    parts = [addr.get("streetAddress"), addr.get("city"), addr.get("region"), addr.get("postalCode"), addr.get("country")]
+    parts = [
+        addr.get("streetAddress"),
+        addr.get("city"),
+        addr.get("region"),
+        addr.get("postalCode"),
+        addr.get("country"),
+    ]
     return ", ".join(p for p in parts if p)
 
 
 def format_admin_address(addr: dict) -> str:
     if addr.get("formatted"):
         return addr["formatted"]
-    parts = [addr.get("streetAddress"), addr.get("locality"), addr.get("region"), addr.get("postalCode"), addr.get("country")]
+    parts = [
+        addr.get("streetAddress"),
+        addr.get("locality"),
+        addr.get("region"),
+        addr.get("postalCode"),
+        addr.get("country"),
+    ]
     return ", ".join(p for p in parts if p)
 
 
@@ -191,6 +215,32 @@ def admin_user_to_user(user: dict) -> dict:
     }
 
 
+def fetch_active_emails(creds: Credentials):
+    """Every email of the domain's accounts that are neither suspended nor archived,
+    lower-cased, from the Admin SDK (the People API does not report account status)."""
+    service = build("admin", "directory_v1", credentials=creds)
+    emails, page_token = set(), None
+    try:
+        while True:
+            results = (
+                service.users().list(domain=DOMAIN, maxResults=500, pageToken=page_token).execute()
+            )
+            for user in results.get("users", []):
+                emails |= active_user_emails(user)
+            page_token = results.get("nextPageToken")
+            if not page_token:
+                return True, emails, None
+    except HttpError as e:
+        return False, set(), e
+
+
+def active_user_emails(user: dict) -> set:
+    if user.get("suspended") or user.get("archived"):
+        return set()
+    addresses = [user.get("primaryEmail")] + [e.get("address") for e in user.get("emails", [])]
+    return {a.lower() for a in addresses if a}
+
+
 def fetch_drive_folders(creds: Credentials, parent_id: str):
     service = build("drive", "v3", credentials=creds)
     folders, page_token = [], None
@@ -199,7 +249,10 @@ def fetch_drive_folders(creds: Credentials, parent_id: str):
             results = (
                 service.files()
                 .list(
-                    q=f"'{parent_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
+                    q=(
+                        f"'{parent_id}' in parents"
+                        " and mimeType='application/vnd.google-apps.folder' and trashed=false"
+                    ),
                     fields="nextPageToken,files(id,name,webViewLink,createdTime)",
                     pageSize=1000,
                     pageToken=page_token,
@@ -311,7 +364,7 @@ def describe_error(err: Exception) -> str:
 def render_folder_table(folders: list) -> str:
     rows = "".join(
         f'<tr><td>{i}</td><td><a href="{f["webViewLink"]}" target="_blank">{f["name"]}</a></td>'
-        f'<td>{f.get("createdTime", "—")}</td></tr>'
+        f"<td>{f.get('createdTime', '—')}</td></tr>"
         for i, f in enumerate(sorted(folders, key=lambda x: x["name"].lower()), start=1)
     )
     return f"""
@@ -325,47 +378,26 @@ def render_folder_table(folders: list) -> str:
     """
 
 
-def render_photo_cell(user: dict) -> str:
-    if not user.get("photo"):
-        return "<td>—</td>"
-    src, alt = html.escape(user["photo"], quote=True), html.escape(user["name"], quote=True)
-    return (
-        f'<td><img src="{src}" alt="{alt}" width="32" height="32" '
-        'style="border-radius:50%;object-fit:cover;display:block" '
-        'referrerpolicy="no-referrer"></td>'
-    )
-
-
-def render_table(users: list, source: str) -> str:
-    rows = "".join(
-        f"<tr><td>{i}</td>{render_photo_cell(u)}<td>{u['name']}</td>"
-        f"<td>{', '.join(u['emails'])}</td>"
-        f"<td>{', '.join(u.get('addresses', [])) or '—'}</td></tr>"
-        for i, u in enumerate(sorted(users, key=lambda x: x["name"].lower()), start=1)
-    )
-    return f"""
-    <h1>{DOMAIN} directory</h1>
-    <p>{len(users)} entries — source: {source}</p>
-    <p><a href="/logout">Logout</a></p>
-    <table border="1" cellpadding="6" cellspacing="0">
-      <tr><th>#</th><th>Photo</th><th>Name</th><th>Email(s)</th><th>Address(es)</th></tr>
-      {rows}
-    </table>
-    """
-
-
-def render_user_folder_match_table(results: list, user_count: int, folder_count: int, show_matched: bool) -> str:
+def render_user_folder_match_table(
+    results: list, user_count: int, folder_count: int, show_matched: bool
+) -> str:
     filtered = [r for r in results if (r["score"] >= NAME_MATCH_THRESHOLD) == show_matched]
     rows = "".join(
-        f"<tr><td>{i}</td><td>{r['user']}</td><td>{r['best_match'] or '—'}</td><td>{r['score']:.2f}</td></tr>"
+        f"<tr><td>{i}</td><td>{r['user']}</td><td>{r['best_match'] or '—'}</td>"
+        f"<td>{r['score']:.2f}</td></tr>"
         for i, r in enumerate(sorted(filtered, key=lambda x: x["user"].lower()), start=1)
     )
-    title = "Users with a matching Drive folder" if show_matched else "Users without a matching Drive folder"
+    title = (
+        "Users with a matching Drive folder"
+        if show_matched
+        else "Users without a matching Drive folder"
+    )
     folder_col = "Associated folder" if show_matched else "Closest folder found"
     other_view = (
         '<p><a href="/audit/missing-folders">Show users without a folder instead</a></p>'
         if show_matched
-        else '<p><a href="/audit/missing-folders?matched=1">Show users with a folder instead</a></p>'
+        else '<p><a href="/audit/missing-folders?matched=1">'
+        "Show users with a folder instead</a></p>"
     )
     return f"""
     <h1>{title}</h1>
@@ -381,9 +413,12 @@ def render_user_folder_match_table(results: list, user_count: int, folder_count:
     """
 
 
-def render_orphan_folders_table(orphans: list, folder_count: int, user_count: int, all_results: list | None = None) -> str:
+def render_orphan_folders_table(
+    orphans: list, folder_count: int, user_count: int, all_results: list | None = None
+) -> str:
     rows = "".join(
-        f"<tr><td>{i}</td><td>{r['folder']}</td><td>{r['best_match'] or '—'}</td><td>{r['score']:.2f}</td></tr>"
+        f"<tr><td>{i}</td><td>{r['folder']}</td><td>{r['best_match'] or '—'}</td>"
+        f"<td>{r['score']:.2f}</td></tr>"
         for i, r in enumerate(sorted(orphans, key=lambda x: x["folder"].lower()), start=1)
     )
     toggle_link = (
@@ -393,13 +428,20 @@ def render_orphan_folders_table(orphans: list, folder_count: int, user_count: in
     )
     if all_results is not None:
         rows = "".join(
-            f"<tr><td>{i}</td><td>{r['folder']}</td><td>{r['best_match'] or '—'}</td><td>{r['score']:.2f}</td>"
+            f"<tr><td>{i}</td><td>{r['folder']}</td><td>{r['best_match'] or '—'}</td>"
+            f"<td>{r['score']:.2f}</td>"
             f"<td>{'MATCHED' if r['score'] >= NAME_MATCH_THRESHOLD else 'MISSING'}</td></tr>"
             for i, r in enumerate(sorted(all_results, key=lambda x: x["score"]), start=1)
         )
-        header = "<tr><th>#</th><th>Folder name</th><th>Closest user found</th><th>Similarity score</th><th>Status</th></tr>"
+        header = (
+            "<tr><th>#</th><th>Folder name</th><th>Closest user found</th>"
+            "<th>Similarity score</th><th>Status</th></tr>"
+        )
     else:
-        header = "<tr><th>#</th><th>Folder name</th><th>Closest user found</th><th>Similarity score</th></tr>"
+        header = (
+            "<tr><th>#</th><th>Folder name</th><th>Closest user found</th>"
+            "<th>Similarity score</th></tr>"
+        )
     return f"""
     <h1>Folders without a matching active user</h1>
     <p>{folder_count} Drive folders checked against {user_count} directory users
@@ -450,26 +492,111 @@ def auth_callback(request: Request):
     return RedirectResponse("/users")
 
 
-@app.get("/users", response_class=HTMLResponse)
-def list_users(request: Request):
-    session_creds = request.session.get("credentials")
-    if not session_creds:
-        return RedirectResponse("/login")
+def users_error(detail: str, people_err=None, admin_err=None) -> JSONResponse:
+    body = {"detail": detail}
+    if people_err is not None:
+        body["people_api_error"] = describe_error(people_err)
+    if admin_err is not None:
+        body["admin_sdk_error"] = describe_error(admin_err)
+    return JSONResponse(body, status_code=403)
 
-    creds = creds_from_session(session_creds)
 
+def keep_active(users: list, active_emails: set) -> list:
+    return [u for u in users if any(e and e.lower() in active_emails for e in u["emails"])]
+
+
+@app.get("/api/users")
+def api_users(creds: SessionCredentials, active_only: bool = False):
+    """The directory as JSON: every account, or with active_only=true only accounts
+    that are neither suspended nor archived."""
+    if creds is None:
+        return JSONResponse({"detail": "Not signed in", "login_url": "/login"}, status_code=401)
     ok, users, source, err = get_directory_users(creds)
-    if ok:
-        return render_table(users, source=source)
+    if not ok:
+        return users_error("The signed-in account could not list the directory", *err)
+    if active_only:
+        status_ok, active_emails, status_err = fetch_active_emails(creds)
+        if not status_ok:
+            return users_error(ACTIVE_ONLY_DENIED, admin_err=status_err)
+        users = keep_active(users, active_emails)
+    ordered = sorted(users, key=lambda u: u["name"].lower())
+    return {
+        "domain": DOMAIN,
+        "source": source,
+        "active_only": active_only,
+        "count": len(ordered),
+        "users": ordered,
+    }
 
-    people_err, admin_err = err
-    return f"""
-    <h1>Access denied</h1>
-    <p>Signed-in account could not list the directory via either API.</p>
-    <p>People API error: {describe_error(people_err)}</p>
-    <p>Admin SDK error: {describe_error(admin_err)}</p>
-    <p><a href="/logout">Logout</a></p>
-    """
+
+ACTIVE_ONLY_DENIED = (
+    "Listing only active accounts needs Admin SDK access, which the signed-in account does not have"
+)
+
+# The /users page is a shell: its script loads the rows from /api/users (passing the page's
+# own active_only flag through) and writes user data with textContent and DOM properties, never
+# as HTML. What each cell holds comes from static/users_page.mjs (tests/js/users_page.test.mjs).
+USERS_PAGE = f"""
+<h1>{DOMAIN} directory</h1>
+<p id="status">Loading…</p>
+<p><a id="switch" href="/users?active_only=true">Show only active accounts</a>
+   | <a href="/logout">Logout</a></p>
+<table border="1" cellpadding="6" cellspacing="0">
+  <thead><tr><th>#</th><th>Photo</th><th>Name</th><th>Email(s)</th><th>Address(es)</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script type="module">
+import {{ apiUrl, failureText, rowCells, statusText, switchLink }}
+  from "/static/users_page.mjs";
+
+const statusLine = document.getElementById("status");
+Object.assign(document.getElementById("switch"), switchLink(location.search));
+
+function addCell(row, cell) {{
+  const td = row.insertCell();
+  if (!cell.image) {{
+    td.textContent = cell.text;
+    return;
+  }}
+  const img = document.createElement("img");
+  const {{ style, ...properties }} = cell.image;
+  Object.assign(img, properties);
+  img.style.cssText = style;
+  td.appendChild(img);
+}}
+
+function showUsers(body) {{
+  statusLine.textContent = statusText(body);
+  const rows = document.getElementById("rows");
+  body.users.forEach((user, index) => {{
+    const row = rows.insertRow();
+    rowCells(user, index).forEach((cell) => addCell(row, cell));
+  }});
+}}
+
+fetch(apiUrl(location.search))
+  .then(async (response) => {{
+    const body = await response.json();
+    if (response.status === 401) {{
+      location.href = body.login_url;
+    }} else if (!response.ok) {{
+      statusLine.textContent = failureText(body);
+    }} else {{
+      showUsers(body);
+    }}
+  }})
+  .catch((error) => {{
+    statusLine.textContent = "Could not load the directory: " + error;
+  }});
+</script>
+"""
+
+
+@app.get("/users", response_class=HTMLResponse)
+def list_users(creds: SessionCredentials):
+    if creds is None:
+        return RedirectResponse("/login")
+    return USERS_PAGE
 
 
 @app.get("/drive/folders", response_class=HTMLResponse)

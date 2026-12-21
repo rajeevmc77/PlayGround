@@ -7,7 +7,12 @@ independent tools live here:
 1. **Directory/Drive web app** (`app.py`) — FastAPI app with "Sign in with Google" (OAuth2).
    Once logged in, a user can:
    - List all names/emails in the `aot-technologies.com` Workspace directory (People API,
-     falls back to Admin SDK Directory API).
+     falls back to Admin SDK Directory API). `GET /api/users` returns it as JSON (`domain`,
+     `source`, `active_only`, `count`, `users`; 401 when signed out, 403 with each API's reason
+     when refused); `?active_only=true` keeps only accounts the Admin SDK reports neither
+     suspended nor archived (403 without Admin SDK access, whichever API listed the users).
+     The `/users` page is a shell whose script renders that API's JSON (text via
+     `textContent`) and switches between all and active-only (`tests/test_app_users_api.py`).
    - List the subfolders of a fixed Google Drive folder.
    - Cross-check directory users against Drive folder names by fuzzy name match (word-by-word
      similarity, not raw character sequence matching — see `name_similarity` in `app.py` for
