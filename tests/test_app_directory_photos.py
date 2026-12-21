@@ -83,29 +83,6 @@ class TestFetchersIncludePhoto:
         assert users[0]["photo"] is None
 
 
-class TestRenderTablePhotoColumn:
-    def _user(self, photo):
-        return {"name": "Asha Rao", "emails": ["asha@x.com"], "addresses": [], "photo": photo}
-
-    def test_header_has_photo_column(self):
-        assert "<th>Photo</th>" in app.render_table([], source="People API")
-
-    def test_photo_rendered_as_small_icon(self):
-        html = app.render_table([self._user(PHOTO_URL)], source="People API")
-        assert f'<img src="{PHOTO_URL}"' in html
-        assert 'width="32" height="32"' in html
-        assert 'alt="Asha Rao"' in html
-
-    def test_missing_photo_shows_dash(self):
-        html = app.render_table([self._user(None)], source="People API")
-        assert "<img" not in html
-        assert "<td>—</td>" in html
-
-    def test_user_without_photo_key(self):
-        user = {"name": "Asha Rao", "emails": ["asha@x.com"], "addresses": []}
-        assert "<img" not in app.render_table([user], source="Admin SDK")
-
-    def test_photo_url_is_attribute_escaped(self):
-        html = app.render_table([self._user('https://x/"onerror="alert(1)')], source="People API")
-        assert '"onerror="' not in html
-        assert "&quot;onerror=&quot;" in html
+# The photo column's rendering (icon size, alt text, dash when missing, a hostile URL kept
+# out of the markup) moved from app.render_table to static/users_page.mjs when /users started
+# rendering /api/users's JSON; those checks live in tests/js/users_page.test.mjs.
