@@ -1,196 +1,226 @@
-# Directory MCP Server Implementation Plan
+# Directory MCP Server Implementation Plan (revised: HTTPS + own OAuth)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A local stdio MCP server that signs in to Google with OAuth and lets Claude list,
-search and look up the `aot-technologies.com` Workspace directory users.
+**Goal:** An HTTPS MCP server that runs its own OAuth authorization server (sign-in proxied to
+Google) and serves directory tools by calling the web app's `GET /api/users` with the user's
+Google token.
 
-**Architecture:** `src/directory_mcp/` split like `jira_backlog/`: `domain/` (pure user record,
-mapping, search), `google/` (OAuth credentials, People API / Admin SDK fetch with fallback),
-`application/` (10-minute cached reader), `server.py` (MCP tools). `src/directory_mcp_server.py`
-runs the server, or the one-time browser sign-in with `--login`.
+**Architecture:** `app.py` learns to accept `Authorization: Bearer`. New package
+`src/directory_mcp/`: `domain/users.py` (pure search/lookup), `directory_api.py` (async
+`/api/users` client), `oauth/google.py` (Google authorize URL, code exchange, refresh),
+`oauth/provider.py` (in-memory `OAuthAuthorizationServerProvider`), `server.py` (`MCPServer`
++ Google callback route + tools). `src/directory_mcp_server.py` runs it under uvicorn with TLS.
 
-**Tech Stack:** Python 3.14, `mcp==2.4.0` (`mcp.server.mcpserver.MCPServer`, `mcp.Client` for
-in-process tests, `mcp.server.mcpserver.exceptions.ToolError`), `google-auth-oauthlib`
-(`InstalledAppFlow`), `google-api-python-client`, pytest, `anyio.run` for async tests.
+**Tech Stack:** Python 3.14, `mcp==2.4.0` (`mcp.server.mcpserver.MCPServer`,
+`mcp.server.auth.provider` models, `mcp.server.auth.settings.AuthSettings` /
+`ClientRegistrationOptions` / `RevocationOptions`, `mcp.server.auth.middleware.auth_context.get_access_token`,
+`mcp.server.mcpserver.exceptions.ToolError`, `mcp.shared.auth.OAuthClientInformationFull` /
+`OAuthToken`), `httpx` (async; tests use `httpx.MockTransport` / `httpx.ASGITransport`),
+`google.auth.jwt.decode(..., verify=False)` for the id_token Google returns from its own token
+endpoint over TLS, pytest + `anyio.run`.
 
 **Spec:** `docs/superpowers/specs/2026-12-21-directory-mcp-design.md`
 
 ## Global Constraints
-- Read-only scopes, exactly: `https://www.googleapis.com/auth/directory.readonly`,
+- Public URL default `https://localhost:8443` (env `DIRECTORY_MCP_PUBLIC_URL`); MCP endpoint
+  `{public}/mcp`; Google callback `{public}/oauth/google/callback`.
+- Web app default `http://localhost:8000` (env `APP_BASE_URL`); data only from
+  `GET {APP_BASE_URL}/api/users`, plus `?active_only=true` when asked.
+- Domain `aot-technologies.com`; Google authorize URL `https://accounts.google.com/o/oauth2/v2/auth`
+  with `hd=aot-technologies.com`, `access_type=offline`, `prompt=consent`,
+  `response_type=code`; token URL `https://oauth2.googleapis.com/token`.
+- Google scopes exactly: `openid`, `email`,
+  `https://www.googleapis.com/auth/directory.readonly`,
   `https://www.googleapis.com/auth/admin.directory.user.readonly`.
-- Domain: `aot-technologies.com`.
-- Files at the project root (`Path(__file__).resolve().parent.parent` from the script):
-  `directory_mcp_credentials.json`, `directory_mcp_token.json`; both added to `.gitignore`.
-- Cache TTL 600 s; search `limit` default 50.
-- People API first (`listDirectoryPeople`, `readMask="names,emailAddresses,addresses,photos"`,
-  `sources="DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"`, `pageSize=1000`); Admin SDK fallback
-  (`users().list(domain, maxResults=500, orderBy="email", projection="full")`). Source labels:
-  `"People API"`, `"Admin SDK"`. Mapping behaviour copied from `app.py` (`person_to_user`,
-  `admin_user_to_user`, `format_*_address`, `primary_photo_url`); `app.py` is not modified.
-- The stdio server must never write to stdout (it is the protocol channel); `--login` may.
-- Not-signed-in message names the command: `python src/directory_mcp_server.py --login`.
-- Code standards from CLAUDE.md: functions <= 20 lines, CC <= 6, nesting <= 2.
+- Google client id/secret from `credentials.json` key `"web"` (project root).
+- MCP scope `directory.read`: the only valid registration scope and `required_scopes`; a client
+  that registers with no scope is given it.
+- Lifetimes: MCP access token 3600 s; MCP refresh token 30 days, rotated on use; MCP auth code
+  300 s, single use; pending Google sign-in 600 s. Every token/code/state from
+  `secrets.token_urlsafe(32)`.
+- Everything in memory; nothing token-like written to disk.
+- `certs/` and its `localhost.pem` / `localhost-key.pem` git-ignored.
+- Tool error texts (exact):
+  - not reachable: `The web app is not reachable at <APP_BASE_URL>. Start it with: source start.sh`
+  - Google sign-in gone: `Your Google sign-in has expired or was revoked. Reconnect aot-directory from Claude's /mcp menu.`
+  - `/api/users` 403: `The directory refused the request: <detail>` plus ` (<reason>)` for each of `people_api_error` / `admin_sdk_error` present
+  - blank query: `query must not be empty`; limit: `limit must be at least 1`;
+    unknown email: `No directory user with email <email>`
+- CLAUDE.md code standards (functions <= 20 lines, CC <= 6, nesting <= 2).
 
 ## Review Focus
-1. Expired or revoked refresh token -> a tool error telling the user to run `--login`, not a crash (Task 3).
-2. Empty / whitespace-only search query, or `limit < 1` -> a tool error, never "return everyone" (Task 4).
-3. Email lookup is case-insensitive and matches any of a user's emails (Task 1).
-4. A person with no names, emails, addresses or photos maps to `"No Name"` and empty tuples (Task 1).
-5. `--login` without `directory_mcp_credentials.json` -> a message saying how to create it, exit 1 (Task 5).
+1. Google callback with an unknown or expired `state` -> HTTP 400 page; never redirect anywhere (Task 5).
+2. Google user outside `aot-technologies.com`, or Google returning `error=access_denied` -> redirect to the client's registered `redirect_uri` with `error=access_denied` and the client's `state`; no code issued (Task 5).
+3. An MCP auth code used twice, or after 300 s, or by another client -> token request fails (Task 5).
+4. Google access token expired at tool-call time -> refreshed transparently; refresh refused by Google -> the "sign-in expired" tool error (Tasks 4, 5, 6).
+5. Web app not running -> the "not reachable" tool error, not a stack trace (Tasks 3, 6).
 
 ---
 
-### Task 1: Domain - user record, mapping, search
+### Task 1: `/api/users` accepts a Bearer token
 
-**Files:**
-- Create: `src/directory_mcp/__init__.py`, `src/directory_mcp/domain/__init__.py`,
-  `src/directory_mcp/domain/users.py`
-- Test: `tests/test_directory_mcp_users.py`
+**Files:** Modify `app.py` (`session_credentials`); Test `tests/test_app_users_api.py`.
 
-**Interfaces:**
-- Produces:
-  - `@dataclass(frozen=True) DirectoryUser(name: str, emails: tuple[str, ...], addresses: tuple[str, ...], photo: str | None)` with `to_dict() -> dict` (lists, not tuples).
-  - `user_from_person(person: Mapping) -> DirectoryUser` (People API shape).
-  - `user_from_admin(user: Mapping) -> DirectoryUser` (Admin SDK shape).
-  - `search_users(users: Sequence[DirectoryUser], query: str, limit: int) -> list[DirectoryUser]` - case-insensitive substring over name, emails, addresses; first `limit` in input order.
-  - `find_by_email(users: Sequence[DirectoryUser], email: str) -> DirectoryUser | None` - case-insensitive, trimmed.
+**Interfaces:** Produces `session_credentials(request) -> Credentials | None`: session cookie
+first (unchanged); else `Authorization: Bearer <token>` (scheme case-insensitive, non-empty
+token) -> `Credentials(token=<token>)`; else None.
 
-- [ ] **Step 1: Write the failing tests**
-  - `test_person_maps_name_emails_formatted_address_and_primary_photo`: person with `names[0].displayName="Asha Rao"`, two emails, address `{"formattedValue": "1 Main St"}`, photos `[{"url": "u1", "metadata": {"primary": True}}]` -> `DirectoryUser("Asha Rao", ("a@x", "b@x"), ("1 Main St",), "u1")`.
-  - `test_person_address_without_formatted_value_joins_parts`: `{"streetAddress": "1 Main", "city": "Pune", "country": "IN"}` -> `"1 Main, Pune, IN"`.
-  - `test_person_with_default_letter_avatar_has_no_photo`: primary photo with `"default": True` -> `photo is None`.
-  - `test_empty_person_is_no_name_with_empty_fields`: `{}` -> `DirectoryUser("No Name", (), (), None)`.
-  - `test_admin_user_maps_full_name_primary_email_locality_and_thumbnail`: `{"name": {"fullName": "B K"}, "primaryEmail": "b@x", "addresses": [{"locality": "Kochi", "country": "IN"}], "thumbnailPhotoUrl": "t"}` -> `("B K", ("b@x",), ("Kochi, IN",), "t")`.
-  - `test_admin_user_without_primary_email_has_no_emails`: `{}` -> emails `()`, name `"No Name"`.
-  - `test_search_matches_name_email_or_address_case_insensitively`: three users; `"pune"` hits address, `"ASHA"` hits name, `"b@x"` hits email.
-  - `test_search_stops_at_limit`: 5 matches, `limit=2` -> first two.
-  - `test_search_with_no_match_is_empty`.
-  - `test_find_by_email_matches_any_email_ignoring_case_and_spaces`: `" B@X "` finds the user whose second email is `b@x`.
-  - `test_find_by_email_unknown_is_none`.
-  - `test_to_dict_uses_lists`.
+- [ ] **Step 1: Failing tests** (call `session_credentials` with `SimpleNamespace(session=..., headers=...)`):
+  - `test_session_credentials_accepts_a_bearer_token` -> `creds.token == "g-token"`, `creds.refresh_token is None`.
+  - `test_session_credentials_prefers_the_session_over_a_bearer_token`.
+  - `test_session_credentials_ignores_other_schemes_and_empty_bearer` (`Basic abc`, `Bearer `, `Bearer` -> None).
+  - `test_api_users_with_bearer_token_calls_google_with_it` (TestClient, no override; monkeypatch `get_directory_users` to record creds; header `Authorization: Bearer g-token` -> 200 and recorded `creds.token == "g-token"`).
+- [ ] **Step 2: Run** `pytest tests/test_app_users_api.py -q` -> new tests FAIL.
+- [ ] **Step 3: Implement** in `app.py`.
+- [ ] **Step 4: Run** -> PASS (all 20).
+- [ ] **Step 5: Commit** `feat(app): /api/users accepts a Google Bearer token`.
 
-- [ ] **Step 2: Run `pytest tests/test_directory_mcp_users.py -q`** - Expected: FAIL (module missing).
-- [ ] **Step 3: Implement the five interfaces in `src/directory_mcp/domain/users.py`.**
-- [ ] **Step 4: Run `pytest tests/test_directory_mcp_users.py -q`** - Expected: PASS.
-- [ ] **Step 5: Commit** `feat(directory_mcp): directory user record, mapping and search`.
+### Task 2: Domain - search and lookup over `/api/users` users
 
-### Task 2: Google directory fetch with fallback
+**Files:** Create `src/directory_mcp/__init__.py`, `src/directory_mcp/domain/__init__.py`,
+`src/directory_mcp/domain/users.py`; Test `tests/test_directory_mcp_users.py`.
 
-**Files:**
-- Create: `src/directory_mcp/google/__init__.py`, `src/directory_mcp/google/directory_api.py`
-- Test: `tests/test_directory_mcp_directory_api.py`
+**Interfaces:** Users are the `/api/users` dicts `{name, emails, addresses, photo}`. Produces
+`search_users(users: Sequence[Mapping], query: str, limit: int) -> list[Mapping]`
+(case-insensitive substring of name, any email, any address; input order; first `limit`;
+`ValueError("query must not be empty")` for blank, `ValueError("limit must be at least 1")`)
+and `find_by_email(users, email: str) -> Mapping | None` (trimmed, case-insensitive, any email).
 
-**Interfaces:**
-- Consumes: `user_from_person`, `user_from_admin`, `DirectoryUser` (Task 1).
-- Produces:
-  - `@dataclass(frozen=True) DirectoryListing(users: tuple[DirectoryUser, ...], source: str)`.
-  - `class DirectoryAccessDenied(Exception)` with attributes `people_reason: str`, `admin_reason: str`; `str()` = `"People API: <people_reason>; Admin SDK: <admin_reason>"`.
-  - `class GoogleDirectory(credentials_provider: Callable[[], Credentials], build_service: Callable[..., Any] = googleapiclient.discovery.build, domain: str = "aot-technologies.com")` with `list_users() -> DirectoryListing`. Calls `build_service("people", "v1", credentials=...)` and, on `HttpError`, `build_service("admin", "directory_v1", credentials=...)`. Both `HttpError` -> `DirectoryAccessDenied` with each error's reason (`error.reason` if set, else `str(error)`). Exceptions from `credentials_provider` propagate unchanged.
+- [ ] **Step 1: Failing tests:** `test_search_matches_name_email_or_address_ignoring_case`,
+  `test_search_keeps_input_order_and_stops_at_limit`, `test_search_no_match_is_empty`,
+  `test_search_blank_query_raises`, `test_search_limit_below_one_raises`,
+  `test_search_tolerates_missing_lists` (user without `emails`/`addresses`),
+  `test_find_by_email_matches_any_email_trimmed_ignoring_case`, `test_find_by_email_unknown_is_none`.
+- [ ] **Step 2-4: Run (FAIL) / implement / run (PASS).**
+- [ ] **Step 5: Commit** `feat(directory_mcp): directory search and email lookup`.
 
-- [ ] **Step 1: Write the failing tests** with fake service objects mimicking the discovery chain (`service.people().listDirectoryPeople(**kw).execute()` and `service.users().list(**kw).execute()`), recording the kwargs.
-  - `test_people_api_pages_are_followed_until_no_next_token`: two pages (`nextPageToken: "p2"` then none) -> 3 users, source `"People API"`, second call got `pageToken="p2"`, first call got the exact `readMask`/`sources`/`pageSize` from Global Constraints.
-  - `test_admin_sdk_used_when_people_api_raises_http_error`: people fake raises `HttpError(resp=Mock(status=403, reason="Forbidden"), content=b"")` -> source `"Admin SDK"`; admin call got `domain="aot-technologies.com"`, `maxResults=500`, `orderBy="email"`, `projection="full"`; pagination followed.
-  - `test_both_apis_denied_raises_with_both_reasons`: both raise -> `DirectoryAccessDenied`, `people_reason` and `admin_reason` non-empty, both in `str(error)`.
-  - `test_credentials_provider_errors_propagate`: provider raises `RuntimeError("x")` -> same `RuntimeError`.
-  - `test_empty_directory_is_an_empty_listing`: people page `{}` -> `users == ()`, source `"People API"`.
+### Task 3: Async `/api/users` client
 
-- [ ] **Step 2: Run `pytest tests/test_directory_mcp_directory_api.py -q`** - Expected: FAIL.
-- [ ] **Step 3: Implement in `src/directory_mcp/google/directory_api.py`** - one small paginating helper shared by both fetchers (callable that takes `pageToken` and returns a page, plus the item key).
-- [ ] **Step 4: Run** - Expected: PASS.
-- [ ] **Step 5: Commit** `feat(directory_mcp): People API / Admin SDK fetch with fallback`.
+**Files:** Create `src/directory_mcp/directory_api.py`; Test `tests/test_directory_mcp_directory_api.py`.
 
-### Task 3: OAuth credentials - load/refresh and login
+**Interfaces:** Produces exceptions `AppUnreachable(base_url)`, `GoogleSignInExpired`,
+`DirectoryRefused(message)` (str = the Global Constraints texts), and
+`class DirectoryApi(base_url: str, client: httpx.AsyncClient)` with
+`async users(google_token: str, active_only: bool) -> dict` (the JSON body). Mapping:
+200 -> body; 401 -> `GoogleSignInExpired`; 403 -> `DirectoryRefused` built from `detail`,
+`people_api_error`, `admin_sdk_error`; `httpx.ConnectError`/`httpx.TimeoutException` ->
+`AppUnreachable`; any other status -> `DirectoryRefused("The directory answered HTTP <status>")`.
+Request: `GET {base}/api/users`, `params={"active_only": "true"}` only when asked, header
+`Authorization: Bearer <token>`. A 403 whose reasons say the token is invalid is NOT special-cased
+(Google's 401 on a dead token reaches `/api/users` as a People/Admin error; Task 6 refreshes
+before calling, so this is rare).
 
-**Files:**
-- Create: `src/directory_mcp/google/credentials.py`
-- Test: `tests/test_directory_mcp_credentials.py`
+- [ ] **Step 1: Failing tests** with `httpx.MockTransport`: `test_sends_bearer_token_and_no_flag_by_default`,
+  `test_passes_active_only_true`, `test_returns_body_on_200`, `test_401_is_google_sign_in_expired`,
+  `test_403_carries_detail_and_each_reason` (exact text), `test_connection_error_is_app_unreachable` (exact text),
+  `test_other_status_is_refused_with_status`.
+- [ ] **Step 2-4: Run / implement / run.**
+- [ ] **Step 5: Commit** `feat(directory_mcp): async client for /api/users`.
 
-**Interfaces:**
-- Produces:
-  - `SCOPES: tuple[str, ...]` = the two scopes from Global Constraints.
-  - `class NotSignedIn(Exception)` - message always contains `python src/directory_mcp_server.py --login`.
-  - `class MissingClientSecrets(Exception)` - message names the file path and says to create a Desktop-app OAuth client in Google Cloud Console and save it there.
-  - `load_credentials(token_path: Path, refresh_request: Callable[[], Request] = google.auth.transport.requests.Request) -> Credentials` - missing file -> `NotSignedIn`; valid -> returned; expired with refresh token -> `creds.refresh(refresh_request())`, rewrite `token_path` with `creds.to_json()`, return; `google.auth.exceptions.RefreshError` or no refresh token -> `NotSignedIn`; unparsable file (`ValueError`) -> `NotSignedIn`.
-  - `login(client_secrets_path: Path, token_path: Path, flow_factory: Callable = InstalledAppFlow.from_client_secrets_file) -> None` - missing secrets -> `MissingClientSecrets`; else `flow_factory(str(client_secrets_path), scopes=list(SCOPES)).run_local_server(port=0)` and write `creds.to_json()` to `token_path`.
+### Task 4: Google sign-in client
 
-- [ ] **Step 1: Write the failing tests** (use `tmp_path`; build real `Credentials` via `Credentials.from_authorized_user_info` for the token files, and patch `Credentials.refresh` / pass fakes where a network call would happen).
-  - `test_missing_token_file_is_not_signed_in_with_login_hint`.
-  - `test_valid_token_is_returned_without_refresh` (expiry in the future; refresh fake must not be called).
-  - `test_expired_token_is_refreshed_and_saved` (expiry in the past, refresh fake sets a new token; file on disk now has the new token).
-  - `test_revoked_refresh_token_is_not_signed_in` (refresh raises `RefreshError`).
-  - `test_expired_token_without_refresh_token_is_not_signed_in`.
-  - `test_corrupt_token_file_is_not_signed_in` (file contains `"not json"`).
-  - `test_login_runs_browser_flow_with_read_only_scopes_and_saves_token` (fake flow factory records scopes == `list(SCOPES)`, `run_local_server` returns creds; token file written).
-  - `test_login_without_client_secrets_raises_missing_client_secrets` (message contains the path and "Desktop").
+**Files:** Create `src/directory_mcp/oauth/__init__.py`, `src/directory_mcp/oauth/google.py`;
+Test `tests/test_directory_mcp_google.py`.
 
-- [ ] **Step 2: Run `pytest tests/test_directory_mcp_credentials.py -q`** - Expected: FAIL.
-- [ ] **Step 3: Implement in `src/directory_mcp/google/credentials.py`.**
-- [ ] **Step 4: Run** - Expected: PASS.
-- [ ] **Step 5: Commit** `feat(directory_mcp): Google OAuth token load, refresh and login`.
+**Interfaces:** Produces `@dataclass(frozen=True) GoogleGrant(access_token: str, refresh_token: str | None, expires_at: float, email: str)`;
+`class GoogleSignInError(Exception)`; `load_google_client(path: Path) -> tuple[str, str]`
+(client id, secret from `["web"]`); `class GoogleOAuth(client_id, client_secret, redirect_uri, http: httpx.AsyncClient, clock: Callable[[], float] = time.time)` with
+`authorize_url(state: str) -> str`, `async exchange_code(code: str) -> GoogleGrant` (email from
+the id_token via `google.auth.jwt.decode(id_token, verify=False)`), `async refresh(grant: GoogleGrant) -> GoogleGrant`
+(keeps refresh_token and email; no refresh_token or Google 400 -> `GoogleSignInError`), and
+`is_domain_email(email: str) -> bool` (module function: ends with `@aot-technologies.com`, case-insensitive).
 
-### Task 4: Cached reader and MCP tools
+- [ ] **Step 1: Failing tests:** `test_authorize_url_has_client_scopes_state_and_domain_hint` (parse the query; exact params from Global Constraints),
+  `test_exchange_code_posts_code_and_returns_grant_with_email` (id_token built with `google.auth.jwt.encode` + a throwaway RSA key, or an unsigned `header.payload.` JWT; `expires_at = clock() + expires_in`),
+  `test_exchange_code_google_error_raises`, `test_refresh_returns_new_access_token_keeping_refresh_and_email`,
+  `test_refresh_without_refresh_token_raises`, `test_refresh_rejected_raises`,
+  `test_is_domain_email` (`a@AOT-Technologies.com` true; `a@gmail.com`, `a@aot-technologies.com.evil.io` false),
+  `test_load_google_client_reads_web_section`.
+- [ ] **Step 2-4: Run / implement / run.**
+- [ ] **Step 5: Commit** `feat(directory_mcp): Google OAuth client`.
 
-**Files:**
-- Create: `src/directory_mcp/application/__init__.py`, `src/directory_mcp/application/cached_directory.py`, `src/directory_mcp/server.py`
-- Test: `tests/test_directory_mcp_cached_directory.py`, `tests/test_directory_mcp_server.py`
+### Task 5: OAuth authorization server provider (in memory)
 
-**Interfaces:**
-- Consumes: `DirectoryListing`, `DirectoryAccessDenied` (Task 2), `NotSignedIn` (Task 3), `search_users`, `find_by_email`, `DirectoryUser.to_dict` (Task 1).
-- Produces:
-  - `class DirectorySource(Protocol): def list_users(self) -> DirectoryListing`.
-  - `class CachedDirectory(source: DirectorySource, clock: Callable[[], float] = time.monotonic, ttl_seconds: float = 600)` with `listing(refresh: bool = False) -> DirectoryListing`. A failed fetch is not cached.
-  - `build_server(directory: CachedDirectory) -> MCPServer` (name `"aot-directory"`) with tools:
-    - `list_directory_users(refresh: bool = False) -> dict` -> `{"source": str, "count": int, "users": [user dicts]}`.
-    - `search_directory_users(query: str, limit: int = 50, refresh: bool = False) -> dict` -> `{"source", "count", "users"}` (count = returned matches).
-    - `get_directory_user(email: str, refresh: bool = False) -> dict` -> the user dict; unknown -> `ToolError("No directory user with email <email>")`.
-    - `NotSignedIn` -> `ToolError(str(error))`; `DirectoryAccessDenied` -> `ToolError("Could not list the directory. " + str(error))`; blank query -> `ToolError("query must not be empty")`; `limit < 1` -> `ToolError("limit must be at least 1")`.
-  - Each tool has a one-line docstring saying what it returns (the model reads it).
+**Files:** Create `src/directory_mcp/oauth/provider.py`; Test `tests/test_directory_mcp_provider.py`.
 
-- [ ] **Step 1: Write the failing cached-directory tests** with a counting fake source and a settable fake clock:
-  - `test_second_call_within_ttl_uses_cache` (one fetch).
-  - `test_call_after_ttl_refetches` (clock + 601 -> two fetches).
-  - `test_refresh_true_bypasses_cache`.
-  - `test_failed_fetch_is_not_cached` (first raises, second succeeds -> two fetches, second returns listing).
-- [ ] **Step 2: Write the failing server tests**, each driving `build_server(...)` through `async with Client(server) as client: await client.call_tool(...)` inside `anyio.run`, asserting `result.is_error` and `result.structured_content` / `result.content[0].text`:
-  - `test_lists_tools_by_name` (`list_tools` returns the three names).
-  - `test_list_returns_source_count_and_users`.
-  - `test_search_returns_matches_and_respects_limit`.
-  - `test_search_blank_query_is_tool_error` (`"   "`).
-  - `test_search_limit_below_one_is_tool_error`.
-  - `test_get_user_by_email` and `test_get_unknown_email_is_tool_error`.
-  - `test_not_signed_in_becomes_tool_error_with_login_hint` (source raises `NotSignedIn`).
-  - `test_access_denied_becomes_tool_error_with_both_reasons`.
-- [ ] **Step 3: Run both test files** - Expected: FAIL.
-- [ ] **Step 4: Implement `cached_directory.py` and `server.py`.**
-- [ ] **Step 5: Run both test files** - Expected: PASS.
-- [ ] **Step 6: Commit** `feat(directory_mcp): cached directory and MCP tools`.
+**Interfaces:** Consumes `GoogleOAuth`, `GoogleGrant`, `GoogleSignInError`, `is_domain_email` (Task 4).
+Produces `class DirectoryOAuthProvider(google: GoogleOAuth, clock: Callable[[], float] = time.time)`
+implementing `OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]`
+(all methods above, `exchange_identity_assertion` raises `NotImplementedError`), plus:
+- `async complete_google_sign_in(state: str, code: str | None, error: str | None) -> str | None` -
+  the URL to send the browser to (client `redirect_uri` with `code`+`state`, or with
+  `error=access_denied`+`state`), or None for an unknown/expired `state`.
+- `async google_access_token(mcp_access_token: str) -> str` - the Google access token behind it,
+  refreshed (and stored) when within 60 s of expiry; `GoogleSignInError` if refresh fails or the token is unknown.
+Behaviour: `register_client` sets `scope="directory.read"` when None; `authorize` stores a pending
+request under a fresh state and returns `google.authorize_url(state)`; access tokens carry
+`subject=<email>`; `exchange_refresh_token` rotates both tokens and keeps the Google grant;
+`revoke_token` removes the access token and its refresh token. Redirect URLs built with
+`mcp.server.auth.provider.construct_redirect_uri`.
 
-### Task 5: Entry script, dependency, ignore rules, docs
+- [ ] **Step 1: Failing tests** (fake `GoogleOAuth` with canned grants; fake clock):
+  `test_register_without_scope_gets_directory_read`, `test_authorize_redirects_to_google_with_a_fresh_state`,
+  `test_callback_issues_code_and_returns_client_redirect_with_state`,
+  `test_callback_unknown_state_is_none`, `test_callback_after_600s_is_none`,
+  `test_callback_google_error_redirects_access_denied`, `test_callback_outside_domain_redirects_access_denied`,
+  `test_code_exchange_returns_tokens_and_code_is_single_use`, `test_code_expires_after_300s`,
+  `test_code_from_another_client_is_not_loaded`, `test_access_token_expires_after_3600s`,
+  `test_refresh_rotates_tokens_and_old_refresh_token_dies`, `test_revoke_access_token_kills_its_refresh_token`,
+  `test_google_access_token_refreshes_near_expiry`, `test_google_access_token_refresh_failure_raises`.
+- [ ] **Step 2-4: Run / implement / run.**
+- [ ] **Step 5: Commit** `feat(directory_mcp): in-memory OAuth provider proxying Google sign-in`.
 
-**Files:**
-- Create: `src/directory_mcp_server.py`
-- Modify: `requirements.txt` (add `mcp==2.4.0  # MCPServer API; 1.x used FastMCP`), `.gitignore` (add `directory_mcp_credentials.json`, `directory_mcp_token.json`), `CLAUDE.md` (new item 5 describing the server, its files, `--login`, the `claude mcp add` line, and add `src/directory_mcp/`, `src/directory_mcp_server.py` to the Definition-of-done scope list)
-- Test: `tests/test_directory_mcp_server_script.py`
+### Task 6: MCP server - auth wiring, Google callback, tools
 
-**Interfaces:**
-- Consumes: `login`, `load_credentials`, `MissingClientSecrets` (Task 3); `GoogleDirectory` (Task 2); `CachedDirectory`, `build_server` (Task 4).
-- Produces: `main(argv: list[str] | None = None, *, run_login: Callable[[], None] | None = None, run_server: Callable[[], None] | None = None) -> int` and module constants `PROJECT_ROOT`, `CLIENT_SECRETS_PATH`, `TOKEN_PATH`. Defaults: `run_login` = `login(CLIENT_SECRETS_PATH, TOKEN_PATH)`; `run_server` = `build_server(CachedDirectory(GoogleDirectory(lambda: load_credentials(TOKEN_PATH)))).run()` (stdio). `if __name__ == "__main__": sys.exit(main())`.
+**Files:** Create `src/directory_mcp/server.py`; Test `tests/test_directory_mcp_server.py`.
 
-- [ ] **Step 1: Write the failing tests**
-  - `test_no_args_runs_server_not_login`.
-  - `test_login_flag_runs_login_prints_where_token_saved_and_returns_0` (capsys stdout contains `directory_mcp_token.json`).
-  - `test_login_without_client_secrets_prints_how_to_create_them_and_returns_1` (fake `run_login` raises `MissingClientSecrets`; stderr has its message).
-  - `test_paths_are_anchored_to_project_root` (`CLIENT_SECRETS_PATH.parent == PROJECT_ROOT`, names as in Global Constraints).
-- [ ] **Step 2: Run** - Expected: FAIL.
-- [ ] **Step 3: Implement `src/directory_mcp_server.py`; update `requirements.txt`, `.gitignore`, `CLAUDE.md`.**
-- [ ] **Step 4: Run `pytest tests/test_directory_mcp_server_script.py -q`** - Expected: PASS.
-- [ ] **Step 5: Smoke test stdio** - `python src/directory_mcp_server.py` started via `mcp.Client(StdioServerParameters(...))` from a scratch script: `list_tools` returns three tools; `list_directory_users` without a token returns `is_error` with the `--login` hint.
-- [ ] **Step 6: Commit** `feat(directory_mcp): server script, --login, docs`.
+**Interfaces:** Consumes Tasks 2-5. Produces `build_server(provider: DirectoryOAuthProvider, directory: DirectoryApi, public_url: str) -> MCPServer`
+named `"aot-directory"`, with `auth=AuthSettings(issuer_url=public_url, resource_server_url=f"{public_url}/mcp", required_scopes=["directory.read"], client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=["directory.read"]), revocation_options=RevocationOptions(enabled=True))`;
+route `GET /oauth/google/callback` (query `state`, `code`, `error`) -> 302 to the provider's URL, or 400 plain text `Unknown or expired sign-in. Start again from Claude.`;
+tools `list_directory_users(active_only=False)`, `search_directory_users(query, active_only=False, limit=50)`,
+`get_directory_user(email, active_only=False)` returning `{source, active_only, count, users}` /
+`{..., users: matches}` / the user dict. Each tool: `get_access_token()` -> `provider.google_access_token`
+-> `directory.users`; `GoogleSignInError`/`GoogleSignInExpired` -> the "sign-in expired" text;
+`AppUnreachable`/`DirectoryRefused`/`ValueError` -> `ToolError(str(error))`.
 
-### Task 6: Definition of done
-- [ ] `ruff check --fix . && ruff format .` - clean.
-- [ ] `radon cc -s -n B src/directory_mcp src/directory_mcp_server.py` - nothing listed.
-- [ ] `vulture src/directory_mcp src/directory_mcp_server.py tests/test_directory_mcp_*.py` - nothing (add to `ignore_names` only for names the MCP SDK reads by decorator, with a comment).
-- [ ] `pytest --cov=src/directory_mcp --cov=src/directory_mcp_server -q tests/test_directory_mcp_*.py` - all green, every new branch covered; then full `pytest -q` - no new failures (the Playwright-Chromium errors in `tests/test_web_toc_page_source.py` are pre-existing).
+- [ ] **Step 1: Failing tests** - drive `build_server(...).streamable_http_app()` through
+  `httpx.AsyncClient(transport=httpx.ASGITransport(app))` with fake Google + `MockTransport` `/api/users`:
+  - `test_protected_resource_metadata_names_this_server` (GET `/.well-known/oauth-protected-resource/mcp` or the path the SDK serves; `authorization_servers == [public_url]`, `scopes_supported` has `directory.read`).
+  - `test_authorization_server_metadata_offers_registration_pkce_and_revocation`.
+  - `test_mcp_without_token_is_401_pointing_at_metadata` (`WWW-Authenticate` has `resource_metadata=`).
+  - `test_full_sign_in_then_tool_call` - register -> `/authorize` (302 to Google URL; read `state`) -> `/oauth/google/callback?state=..&code=g` (302 to client redirect with `code`) -> `/token` with PKCE verifier -> MCP `initialize` + `tools/call list_directory_users {"active_only": true}` with Bearer -> `/api/users` saw `Bearer <google token>` and `active_only=true`; result has the users.
+  - `test_callback_unknown_state_is_400`.
+  - Tool-level tests calling the tool functions with a patched `get_access_token`: search/get/blank query/limit/unknown email/app unreachable/sign-in expired/refused texts.
+- [ ] **Step 2-4: Run / implement / run.** Adjust the well-known path assertion to what the SDK actually serves and note it in the report.
+- [ ] **Step 5: Commit** `feat(directory_mcp): MCP server with OAuth and directory tools`.
+
+### Task 7: Run script, config, docs, TLS smoke test
+
+**Files:** Create `src/directory_mcp_server.py`; Modify `requirements.txt` (`mcp==2.4.0`),
+`.gitignore` (`certs/`), `CLAUDE.md` (new item 5: what the server is, setup - mkcert, Google
+redirect URI, `NODE_EXTRA_CA_CERTS`, `claude mcp add --transport http aot-directory https://localhost:8443/mcp`;
+add `src/directory_mcp/`, `src/directory_mcp_server.py` to the Definition-of-done scope),
+`pyproject.toml` (vulture names the SDK calls by decorator, with a comment, only if Task 8 needs it);
+Test `tests/test_directory_mcp_server_script.py`.
+
+**Interfaces:** Produces `load_settings(env: Mapping[str, str]) -> Settings` (`public_url`,
+`app_base_url`, `host="127.0.0.1"`, `port` parsed from `public_url`, default 8443),
+`missing_certificate_message(cert_dir: Path) -> str | None` (names the `mkcert` command when
+either file is missing), `main(argv=None, *, serve=None) -> int` (prints the message and returns 1
+when certs are missing; else builds everything and calls `serve(app, settings, cert, key)`, default
+uvicorn with `ssl_certfile`/`ssl_keyfile`). Reads `.env` via the environment only (no new dependency).
+
+- [ ] **Step 1: Failing tests:** `test_settings_defaults`, `test_settings_from_env_and_port_from_url`,
+  `test_missing_certificate_message_names_mkcert`, `test_main_without_certs_returns_1`,
+  `test_main_serves_with_tls_files` (fake `serve` records arguments).
+- [ ] **Step 2-4: Run / implement / run.**
+- [ ] **Step 5: TLS smoke test** (scratch dir, self-signed cert via `openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 1`): start the script on 8443 in the background; `curl -sk https://localhost:8443/.well-known/oauth-authorization-server` -> JSON with `registration_endpoint`; `curl -sk -o /dev/null -w "%{http_code}" -X POST https://localhost:8443/mcp` -> 401; stop it.
+- [ ] **Step 6: Commit** `feat(directory_mcp): HTTPS run script, setup docs`.
+
+### Task 8: Definition of done
+- [ ] `ruff check --fix . && ruff format .` - clean for the touched files.
+- [ ] `radon cc -s -n B src/directory_mcp src/directory_mcp_server.py` - nothing listed (app.py's `name_similarity` C is pre-existing and out of scope).
+- [ ] `vulture .` (as the repo runs it) - nothing new.
+- [ ] `pytest --cov=src/directory_mcp --cov=src/directory_mcp_server tests/test_directory_mcp_*.py tests/test_app_users_api.py -q` - green, every new branch covered; then full `pytest -q` - only the pre-existing Playwright-Chromium errors.
 - [ ] Commit any fixes.
