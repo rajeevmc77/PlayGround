@@ -309,7 +309,7 @@ def test_code_exchange_returns_tokens_and_code_is_single_use():
         assert (access.resource, access.subject) == (RESOURCE, EMAIL)
         refresh = await flow.load_refresh(tokens.refresh_token)
         assert (refresh.client_id, refresh.scopes) == ("client-1", ["directory.read"])
-        assert refresh.subject == EMAIL
+        assert (refresh.resource, refresh.subject) == (RESOURCE, EMAIL)
 
         assert await flow.load_code(code) is None
         with pytest.raises(TokenError) as reused:
@@ -402,8 +402,59 @@ def test_refresh_rotates_tokens_and_old_refresh_token_dies():
         access = await flow.provider.load_access_token(new.access_token)
         assert access.expires_at == NOW + 3700
         assert (access.resource, access.subject) == (RESOURCE, EMAIL)
-        assert (await flow.load_refresh(new.refresh_token)).expires_at == NOW + 100 + 30 * DAY
+        refresh = await flow.load_refresh(new.refresh_token)
+        assert refresh.expires_at == NOW + 100 + 30 * DAY
+        assert (refresh.resource, refresh.subject) == (RESOURCE, EMAIL)
         assert await flow.provider.google_access_token(new.access_token) == "google-access"
+
+    _run(scenario)
+
+
+def test_another_client_cannot_exchange_a_refresh_token():
+    async def scenario(flow):
+        tokens = await flow.sign_in()
+        loaded = await flow.load_refresh(tokens.refresh_token)
+        with pytest.raises(TokenError) as refused:
+            await flow.provider.exchange_refresh_token(_client("client-2"), loaded, loaded.scopes)
+        assert refused.value.error == "invalid_grant"
+        assert await flow.load_refresh(tokens.refresh_token), "the attempt must not use it up"
+        assert await flow.provider.load_access_token(tokens.access_token)
+
+    _run(scenario)
+
+
+def test_refresh_with_fewer_scopes_narrows_only_the_access_token():
+    """RFC 6749 6: the new refresh token keeps the scopes the user granted."""
+
+    async def scenario(flow):
+        granted = ["directory.read", "other"]
+        code = (await flow.callback(await flow.start(scopes=granted)))["code"]
+        tokens = await flow.provider.exchange_authorization_code(
+            flow.client, await flow.load_code(code)
+        )
+        loaded = await flow.load_refresh(tokens.refresh_token)
+        narrowed = await flow.provider.exchange_refresh_token(
+            flow.client, loaded, ["directory.read"]
+        )
+        assert narrowed.scope == "directory.read"
+        access = await flow.provider.load_access_token(narrowed.access_token)
+        assert access.scopes == ["directory.read"]
+        assert (await flow.load_refresh(narrowed.refresh_token)).scopes == granted
+
+    _run(scenario)
+
+
+@pytest.mark.parametrize("revoked", ["access", "refresh"])
+def test_revoking_after_a_rotation_kills_the_new_tokens(revoked):
+    async def scenario(flow):
+        new = await flow.rotate(await flow.sign_in())
+        access = await flow.provider.load_access_token(new.access_token)
+        refresh = await flow.load_refresh(new.refresh_token)
+        await flow.provider.revoke_token(access if revoked == "access" else refresh)
+        assert await flow.provider.load_access_token(new.access_token) is None
+        assert await flow.load_refresh(new.refresh_token) is None
+        with pytest.raises(GoogleSignInError):
+            await flow.provider.google_access_token(new.access_token)
 
     _run(scenario)
 
@@ -546,17 +597,20 @@ def test_purging_keeps_what_has_not_expired():
 
 
 def test_reprs_hold_no_secret():
+    """Our own classes only: the SDK's models print their fields."""
+
     async def scenario(flow):
+        await flow.provider.register_client(_client(client_secret="client-secret"))
         state, code, tokens = await flow.start(), await flow.code(), await flow.sign_in()
         parts = [flow.provider, *vars(flow.provider).values()]
         stores = [s for part in parts for s in getattr(part, "__dict__", {}).values()]
-        held = [entry for s in stores if isinstance(s, dict) for entry in s.values()]
-        assert len(held) == 4  # pending sign-in, code, and the session under both its tokens
-        shown = repr(parts[0]) + repr(vars(flow.provider)["_sessions"]) + repr(held)
-        for secret in (state, code, tokens.access_token, tokens.refresh_token):
+        entries = [entry for s in stores if isinstance(s, dict) for entry in s.values()]
+        records = [e for e in entries if not isinstance(e, OAuthClientInformationFull)]
+        assert len(records) == 4  # pending sign-in, code, and the session under both its tokens
+        shown = repr(flow.provider) + repr(vars(flow.provider)["_sessions"]) + repr(records)
+        issued = (state, code, tokens.access_token, tokens.refresh_token)
+        for secret in (*issued, "client-state", "google-access", "google-refresh", "client-secret"):
             assert secret not in shown
-        assert "client-state" not in shown
-        assert "google-access" not in shown
 
     _run(scenario)
 

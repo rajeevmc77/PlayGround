@@ -29,10 +29,13 @@ class SessionStore:
         self._by_refresh: dict[str, Session] = {}
 
     def open(self, code: AuthorizationCode, grant: GoogleGrant) -> Session:
-        owner = {"client_id": code.client_id, "scopes": code.scopes, "subject": code.subject}
-        access = AccessToken(
-            **owner, **self._fresh_token(ACCESS_TOKEN_SECONDS), resource=code.resource
-        )
+        owner = {
+            "client_id": code.client_id,
+            "scopes": code.scopes,
+            "resource": code.resource,
+            "subject": code.subject,
+        }
+        access = AccessToken(**owner, **self._fresh_token(ACCESS_TOKEN_SECONDS))
         refresh = RefreshToken(**owner, **self._fresh_token(REFRESH_TOKEN_SECONDS))
         session = Session(grant, access, refresh)
         self._index(session)
