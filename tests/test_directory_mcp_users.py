@@ -57,3 +57,7 @@ def test_find_by_email_unknown_is_none(email):
     blank = {"name": "Gus Blank", "emails": [None, ""]}
 
     assert find_by_email([blank, {"name": "Dev Bare"}, *EVERYONE], email) is None
+
+
+def test_search_ignores_spaces_around_the_query():
+    assert search_users(EVERYONE, "  asha ", 10) == [ASHA]

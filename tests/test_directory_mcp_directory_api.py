@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from directory_mcp.directory_api import (
+    AppTooSlow,
     AppUnreachable,
     DirectoryApi,
     DirectoryRefused,
@@ -14,6 +15,7 @@ from directory_mcp.directory_api import (
 BASE = "http://localhost:8000"
 TOKEN = "google-secret-token"
 UNREACHABLE = f"The web app is not reachable at {BASE}. Start it with: source start.sh"
+LISTING = {"source": "people", "active_only": False, "users": [{"name": "Ann"}]}
 EXPIRED = (
     "Your Google sign-in has expired or was revoked. "
     "Reconnect aot-directory from Claude's /mcp menu."
@@ -44,7 +46,7 @@ def sent_request(**options):
 
     def handler(request):
         seen.append(request)
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json=LISTING)
 
     fetch_users(handler, **options)
     return seen[0]
@@ -71,9 +73,7 @@ def test_trailing_slash_on_base_url_does_not_double_up():
 
 
 def test_returns_body_on_200():
-    body = {"count": 1, "users": [{"name": "Ann"}]}
-
-    assert fetch_users(answering(200, json=body)) == body
+    assert fetch_users(answering(200, json=LISTING)) == LISTING
 
 
 def test_401_is_google_sign_in_expired():
@@ -110,13 +110,21 @@ def test_403_carries_detail_and_each_reason(reasons, suffix):
 
 @pytest.mark.parametrize(
     "error_type",
-    [httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError],
+    [httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError],
 )
 def test_connection_error_is_app_unreachable(error_type):
     with pytest.raises(AppUnreachable) as raised:
         fetch_users(failing(error_type))
 
     assert str(raised.value) == UNREACHABLE
+
+
+def test_a_slow_answer_is_not_reported_as_an_app_that_is_down():
+    with pytest.raises(AppTooSlow) as raised:
+        fetch_users(failing(httpx.ReadTimeout))
+
+    assert str(raised.value) == f"The web app at {BASE} took too long to answer. Try again."
+    assert raised.value.__suppress_context__
 
 
 def test_transport_error_quoting_the_token_stays_out_of_the_traceback():
@@ -151,3 +159,25 @@ def test_403_without_a_detail_is_refused_with_status():
         fetch_users(answering(403, json={"message": "blocked"}))
 
     assert str(raised.value) == "The directory answered HTTP 403"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"secret": "leak"},
+        {key: value for key, value in LISTING.items() if key != "source"},
+        {key: value for key, value in LISTING.items() if key != "active_only"},
+        {key: value for key, value in LISTING.items() if key != "users"},
+        {**LISTING, "users": None},
+        {**LISTING, "users": "leak"},
+        {**LISTING, "users": {"name": "leak"}},
+    ],
+)
+def test_a_200_that_is_not_a_user_list_is_refused_without_quoting_it(body):
+    with pytest.raises(DirectoryRefused) as raised:
+        fetch_users(answering(200, json=body))
+
+    assert str(raised.value) == (
+        "The web app's answer was not a user list. Check that APP_BASE_URL points to it."
+    )

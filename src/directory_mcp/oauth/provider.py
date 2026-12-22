@@ -9,7 +9,6 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
-    IdentityAssertionParams,
     OAuthAuthorizationServerProvider,
     RefreshToken,
     RegistrationError,
@@ -174,11 +173,6 @@ class DirectoryOAuthProvider(
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         self._sessions.revoke(token.token)
-
-    async def exchange_identity_assertion(
-        self, client: OAuthClientInformationFull, params: IdentityAssertionParams
-    ) -> OAuthToken:
-        raise NotImplementedError
 
     async def google_access_token(self, mcp_access_token: str) -> str:
         """The Google access token behind an MCP one, renewed when it is about to expire."""

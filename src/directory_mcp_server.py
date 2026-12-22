@@ -39,6 +39,8 @@ PUBLIC_HOSTS = ("localhost", "127.0.0.1")
 # As urlsplit names them: [::1] without its brackets.
 PLAIN_HTTP_HOSTS = ("localhost", "127.0.0.1", "::1")
 HTTP_TIMEOUT_SECONDS = 60
+# Never through a proxy: the request to the web app carries the user's Google token.
+DIRECT_MOUNTS = {"all://localhost": None, "all://127.0.0.1": None, "all://[::1]": None}
 BAD_PUBLIC_URL = (
     "DIRECTORY_MCP_PUBLIC_URL must be https on localhost or 127.0.0.1; a port is required "
     "(for example https://localhost:8443) and nothing may follow it."
@@ -147,6 +149,11 @@ def _unusable_client(path: Path) -> SettingsError:
     )
 
 
+def build_http_client() -> httpx.AsyncClient:
+    """For Google and the web app; only Google may be reached through a configured proxy."""
+    return httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, mounts=DIRECT_MOUNTS)
+
+
 def build_https_app(
     settings: Settings, client_id: str, client_secret: str, http: httpx.AsyncClient
 ) -> Starlette:
@@ -206,7 +213,7 @@ def main(argv: list[str] | None = None, *, serve: Serve | None = None) -> int:
     except SettingsError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
+    http = build_http_client()
     app = build_https_app(settings, client_id, client_secret, http)
     (serve or serve_https)(app, settings, args.cert_dir / CERT_NAME, args.cert_dir / KEY_NAME)
     return 0

@@ -482,12 +482,21 @@ def _refusing_connections(request):
     raise httpx.ConnectError("boom", request=request)
 
 
+def _timing_out(request):
+    raise httpx.ReadTimeout("boom", request=request)
+
+
 @pytest.mark.parametrize(
     ("answer", "text"),
     [
         (
             _refusing_connections,
             f"The web app is not reachable at {APP_URL}. Start it with: source start.sh",
+        ),
+        (_timing_out, f"The web app at {APP_URL} took too long to answer. Try again."),
+        (
+            lambda request: httpx.Response(200, json={}),
+            "The web app's answer was not a user list. Check that APP_BASE_URL points to it.",
         ),
         (lambda request: httpx.Response(401), EXPIRED),
         (

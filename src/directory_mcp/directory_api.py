@@ -10,6 +10,11 @@ class AppUnreachable(Exception):
         )
 
 
+class AppTooSlow(Exception):
+    def __init__(self, base_url: str):
+        super().__init__(f"The web app at {base_url} took too long to answer. Try again.")
+
+
 class GoogleSignInExpired(Exception):
     def __init__(self):
         super().__init__(
@@ -35,7 +40,7 @@ class DirectoryApi:
             raise _refusal(response)
         if response.status_code != 200:
             raise _unexpected(response)
-        return _json_object(response)
+        return _user_list(response)
 
     async def _get_users(self, google_token: str, active_only: bool) -> httpx.Response:
         try:
@@ -44,9 +49,21 @@ class DirectoryApi:
                 params={"active_only": "true"} if active_only else None,
                 headers={"Authorization": f"Bearer {google_token}"},
             )
+        except httpx.ReadTimeout:
+            raise AppTooSlow(self._base_url) from None
         except httpx.TransportError:
             # Not chained: a protocol error can quote the Authorization header.
             raise AppUnreachable(self._base_url) from None
+
+
+def _user_list(response: httpx.Response) -> dict:
+    """A 200 body holding what the tools read from it; none of a wrong one is quoted."""
+    body = _json_object(response)
+    if not ({"source", "active_only"} <= body.keys() and isinstance(body.get("users"), list)):
+        raise DirectoryRefused(
+            "The web app's answer was not a user list. Check that APP_BASE_URL points to it."
+        )
+    return body
 
 
 def _refusal(response: httpx.Response) -> DirectoryRefused:

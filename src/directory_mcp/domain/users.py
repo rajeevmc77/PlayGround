@@ -10,7 +10,7 @@ def search_users(users: Sequence[Mapping], query: str, limit: int) -> list[Mappi
         raise ValueError("query must not be empty")
     if limit < 1:
         raise ValueError("limit must be at least 1")
-    needle = query.casefold()
+    needle = query.strip().casefold()
     return [user for user in users if _mentions(user, needle)][:limit]
 
 

@@ -1,6 +1,9 @@
 """The HTTPS run script: settings, the checks before serving, and what it hands the server."""
 
 import json
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -308,6 +311,63 @@ def test_the_http_client_waits_60_seconds_and_closes_with_the_server(
     assert client.timeout == httpx.Timeout(60)
     assert open_while_serving == [True]
     assert client.is_closed
+
+
+class RecordingProxy(BaseHTTPRequestHandler):
+    """Stands in for a proxy: notes each request line and answers 200."""
+
+    def do_GET(self):
+        self.server.seen.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def proxy(monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RecordingProxy)
+    server.seen = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{server.server_port}")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def _unused_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _get(url: str) -> None:
+    async def get():
+        async with script.build_http_client() as client:
+            await client.get(url, headers={"Authorization": "Bearer google-token"})
+
+    anyio.run(get)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_a_loopback_request_never_reaches_a_proxy(proxy, host):
+    url = f"http://{host}:{_unused_port()}/api/users"
+
+    with pytest.raises(httpx.ConnectError):
+        _get(url)
+
+    assert proxy.seen == []
+
+
+def test_other_hosts_still_use_the_proxy(proxy):
+    _get("http://directory.invalid/api/users")
+
+    assert proxy.seen == ["http://directory.invalid/api/users"]
 
 
 def test_default_serve_uses_tls_on_loopback_without_an_access_log(

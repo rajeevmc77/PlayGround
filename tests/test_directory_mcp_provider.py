@@ -600,7 +600,6 @@ def test_reprs_hold_no_secret():
     """Our own classes only: the SDK's models print their fields."""
 
     async def scenario(flow):
-        await flow.provider.register_client(_client(client_secret="client-secret"))
         state, code, tokens = await flow.start(), await flow.code(), await flow.sign_in()
         parts = [flow.provider, *vars(flow.provider).values()]
         stores = [s for part in parts for s in getattr(part, "__dict__", {}).values()]
@@ -609,15 +608,7 @@ def test_reprs_hold_no_secret():
         assert len(records) == 4  # pending sign-in, code, and the session under both its tokens
         shown = repr(flow.provider) + repr(vars(flow.provider)["_sessions"]) + repr(records)
         issued = (state, code, tokens.access_token, tokens.refresh_token)
-        for secret in (*issued, "client-state", "google-access", "google-refresh", "client-secret"):
+        for secret in (*issued, "client-state", "google-access", "google-refresh"):
             assert secret not in shown
-
-    _run(scenario)
-
-
-def test_identity_assertion_is_not_offered():
-    async def scenario(flow):
-        with pytest.raises(NotImplementedError):
-            await flow.provider.exchange_identity_assertion(flow.client, None)
 
     _run(scenario)

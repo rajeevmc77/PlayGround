@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 
 from directory_mcp.directory_api import (
+    AppTooSlow,
     AppUnreachable,
     DirectoryApi,
     DirectoryRefused,
@@ -26,6 +27,14 @@ from directory_mcp.oauth.provider import SCOPE, DirectoryOAuthProvider
 MCP_PATH = "/mcp"
 GOOGLE_CALLBACK_PATH = "/oauth/google/callback"
 UNKNOWN_SIGN_IN = "Unknown or expired sign-in. Start again from Claude."
+# Errors whose own text tells the user what happened.
+_EXPLAINED_ERRORS = (
+    GoogleUnreachable,
+    GoogleSignInExpired,
+    AppUnreachable,
+    AppTooSlow,
+    DirectoryRefused,
+)
 
 
 def build_server(
@@ -132,7 +141,7 @@ class _DirectoryTools:
         beyond their own text can reach a log."""
         try:
             return await self._directory.users(await self._google_token(), active_only)
-        except (GoogleUnreachable, GoogleSignInExpired, AppUnreachable, DirectoryRefused) as error:
+        except _EXPLAINED_ERRORS as error:
             raise ToolError(str(error)) from None
         except GoogleSignInError:
             raise ToolError(str(GoogleSignInExpired())) from None
