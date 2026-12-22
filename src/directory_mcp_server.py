@@ -113,8 +113,9 @@ def missing_certificate_message(cert_dir: Path) -> str | None:
     if cert.is_file() and key.is_file():
         return None
     return (
-        f"No TLS certificate in {cert_dir}. Create one with:\n"
-        "  mkcert -install  # first time only: makes this Mac trust mkcert's certificates\n"
+        f"No TLS certificate in {cert_dir}. Create one with the commands below. The first "
+        "makes this Mac trust mkcert's certificates and is needed the first time only.\n"
+        "  mkcert -install\n"
         f"  mkdir -p {_quoted(cert_dir)}\n"
         f"  mkcert -cert-file {_quoted(cert)} -key-file {_quoted(key)} localhost 127.0.0.1"
     )

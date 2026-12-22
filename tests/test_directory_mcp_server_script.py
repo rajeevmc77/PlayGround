@@ -187,12 +187,13 @@ def test_missing_certificate_message_names_mkcert(cert_dir, missing):
 
     message = script.missing_certificate_message(cert_dir)
 
-    assert (
+    commands = [line.strip() for line in message.splitlines() if line.startswith(" ")]
+    assert commands == [
+        "mkcert -install",
+        f"mkdir -p {cert_dir}",
         f"mkcert -cert-file {cert_dir}/localhost.pem -key-file {cert_dir}/localhost-key.pem "
-        "localhost 127.0.0.1"
-    ) in message
-    assert f"mkdir -p {cert_dir}" in message
-    assert "mkcert -install" in message
+        "localhost 127.0.0.1",
+    ]
     assert "first time only" in message
 
 
