@@ -17,3 +17,4 @@ JIRA.postman_collection.json
 .env
 llm_compare_config.toml
 .superpowers/
+certs/

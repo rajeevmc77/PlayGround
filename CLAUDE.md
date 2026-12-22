@@ -13,6 +13,8 @@ independent tools live here:
      suspended nor archived (403 without Admin SDK access, whichever API listed the users).
      The `/users` page is a shell whose script renders that API's JSON (text via
      `textContent`) and switches between all and active-only (`tests/test_app_users_api.py`).
+     With no session cookie, `/api/users` also accepts an `Authorization: Bearer <Google access
+     token>` header, and it answers 401 when the Google sign-in has expired.
    - List the subfolders of a fixed Google Drive folder.
    - Cross-check directory users against Drive folder names by fuzzy name match (word-by-word
      similarity, not raw character sequence matching — see `name_similarity` in `app.py` for
@@ -152,6 +154,30 @@ and prints which path works and why.
    re-fetches each time it is opened, `/api/llm-image/<path>` serves images from under `output/`;
    a missing file shows "Run src/build_llm_comparison.py first"; helpers in `llm_compare_view.mjs`).
 
+5. **Directory MCP server** (`src/directory_mcp/`, `src/directory_mcp_server.py`) — lets Claude
+   query the company directory over MCP (`https://localhost:8443/mcp`, bound to 127.0.0.1). It is
+   its own OAuth server, signing the user in through Google and calling the web app's
+   `/api/users` with their Google token: Claude never talks to Google or receives a Google token,
+   only this server's own. Tools: `list_directory_users`, `search_directory_users`,
+   `get_directory_user` (each takes `active_only`). Setup, in order:
+   `pip install -r requirements.txt` (for `mcp`); once per machine,
+   `brew install mkcert` and `mkcert -install` (asks for the Mac password; without it the browser
+   warns on `https://localhost:8443` during sign-in); `mkdir -p certs && mkcert -cert-file
+   certs/localhost.pem -key-file certs/localhost-key.pem localhost 127.0.0.1` (plain `mkcert`
+   would write `localhost+1.pem`; `certs/` is git-ignored); add the redirect URI
+   `https://localhost:8443/oauth/google/callback` to the Web client of `credentials.json`; run the
+   web app (`source start.sh`, which stays in the foreground) and, in a second terminal after
+   `source venv/bin/activate`, `python src/directory_mcp_server.py`; `claude mcp add --transport
+   http aot-directory https://localhost:8443/mcp`; start Claude with
+   `NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"` set; sign in from `/mcp`.
+   `DIRECTORY_MCP_PUBLIC_URL` (https on localhost or 127.0.0.1, with a port) and `APP_BASE_URL`
+   (default `http://localhost:8000`; https, or http on loopback only, since it receives the
+   Google token) come from the environment. Everything is in memory, so a restart means
+   signing in again. Client registration is open, so only loopback redirect URIs are accepted: do
+   not loosen that without a per-client consent page or a browser-bound cookie. Replaying a used
+   refresh token does not end the session - revisit before any hosting. uvicorn's access log stays
+   off, since it would record Google's one-time code from the callback URL.
+
 ## Folder structure
 - `app.py` — the FastAPI app; stays in the project root (its own entry point).
 - `src/` — Python modules and scripts. `mo_toc/` is the main indexing library (see item 2 above).
@@ -233,7 +259,8 @@ real-1685-page-PDF integration tests) and the `tests/` suite, scoped to the new 
 `src/mo_toc/`, `src/build_mo_toc.py`, `src/serve_mo_toc.py`, `src/web_toc/`,
 `src/build_web_toc.py`, `src/build_web_pages.py`, `src/comparison/`, `src/build_comparison.py`,
 `src/shared/`, `src/jira_backlog/`, `src/create_jira_backlog.py`, `src/llm_compare/`,
-`src/build_llm_comparison.py`, and `tests/` (including
+`src/build_llm_comparison.py`, `src/directory_mcp/`, `src/directory_mcp_server.py`, and `tests/`
+(including
 `tests/js/`, the viewer's pure JS helpers, run by `node --test` from `tests/test_viewer_js.py`)
 — not the whole
 repo: `app.py`, `src/check_directory_access.py`, and `Archive DO NOT Refer/` are legacy/

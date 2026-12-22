@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httplib2
 import pytest
 from fastapi.testclient import TestClient
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 os.environ.setdefault("SESSION_SECRET", "test-secret")
@@ -147,7 +148,7 @@ def test_users_page_helpers_are_served_as_javascript(signed_in_client):
 
 
 def test_session_credentials_is_none_without_a_session():
-    assert directory_app.session_credentials(SimpleNamespace(session={})) is None
+    assert directory_app.session_credentials(SimpleNamespace(session={}, headers={})) is None
 
 
 def test_session_credentials_rebuilds_credentials_from_the_session():
@@ -161,13 +162,56 @@ def test_session_credentials_rebuilds_credentials_from_the_session():
                 "client_secret": "s",
                 "scopes": ["openid"],
             }
-        }
+        },
+        headers={},
     )
 
     creds = directory_app.session_credentials(request)
 
     assert creds.token == "t"
     assert creds.refresh_token == "r"
+
+
+def _request(authorization, session=None):
+    return SimpleNamespace(session=session or {}, headers={"authorization": authorization})
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "bearer", "BEARER"])
+def test_session_credentials_accepts_a_bearer_token(scheme):
+    creds = directory_app.session_credentials(_request(f"{scheme} g-token"))
+
+    assert creds.token == "g-token"
+    assert creds.refresh_token is None
+
+
+def test_session_credentials_prefers_the_session_over_a_bearer_token():
+    session = {"credentials": {"token": "session-token"}}
+
+    creds = directory_app.session_credentials(_request("Bearer g-token", session))
+
+    assert creds.token == "session-token"
+
+
+@pytest.mark.parametrize("authorization", ["Basic abc", "Bearer ", "Bearer", "Bearer    ", ""])
+def test_session_credentials_ignores_other_schemes_and_empty_bearer(authorization):
+    assert directory_app.session_credentials(_request(authorization)) is None
+
+
+def test_api_users_with_bearer_token_calls_google_with_it(monkeypatch):
+    calls = []
+
+    def fake_get_directory_users(creds):
+        calls.append(creds)
+        return True, [ASHA], "People API", None
+
+    monkeypatch.setattr(directory_app, "get_directory_users", fake_get_directory_users)
+
+    response = TestClient(directory_app.app).get(
+        "/api/users", headers={"Authorization": "Bearer g-token"}
+    )
+
+    assert response.status_code == 200
+    assert [creds.token for creds in calls] == ["g-token"]
 
 
 ACTIVE_EMAILS = {"asha@aot-technologies.com"}
@@ -287,3 +331,51 @@ def test_users_page_offers_the_active_only_switch(signed_in_client):
 
     assert '<a id="switch" href="/users?active_only=true">Show only active accounts</a>' in page
     assert "switchLink(location.search)" in page
+
+
+EXPIRED = {"detail": "Your Google sign-in has expired", "login_url": "/login"}
+
+
+def _expired(*_args, **_kwargs):
+    raise RefreshError("no refresh token")
+
+
+def test_api_users_expired_sign_in_while_listing_is_401(signed_in_client, monkeypatch):
+    client, _ = signed_in_client
+    monkeypatch.setattr(directory_app, "get_directory_users", _expired)
+
+    response = client.get("/api/users")
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED
+
+
+def test_api_users_expired_sign_in_during_the_status_lookup_is_401(signed_in_client, monkeypatch):
+    client, _ = signed_in_client
+    monkeypatch.setattr(directory_app, "fetch_active_emails", _expired)
+
+    response = client.get("/api/users?active_only=true")
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED
+
+
+class _ExpiredService:
+    """A Google API service whose every request fails to refresh its token."""
+
+    def people(self):
+        return self
+
+    def listDirectoryPeople(self, **_kwargs):
+        return SimpleNamespace(execute=_expired)
+
+
+def test_api_users_with_a_rejected_bearer_token_is_401(monkeypatch):
+    monkeypatch.setattr(directory_app, "build", lambda *_args, **_kwargs: _ExpiredService())
+
+    response = TestClient(directory_app.app).get(
+        "/api/users", headers={"Authorization": "Bearer stale"}
+    )
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED

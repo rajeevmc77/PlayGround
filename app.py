@@ -47,6 +47,7 @@ os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
@@ -103,10 +104,20 @@ def creds_from_session(data: dict) -> Credentials:
     return Credentials(**data)
 
 
+def bearer_credentials(authorization: str) -> Credentials | None:
+    """Credentials for an `Authorization: Bearer <Google access token>` header value."""
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return Credentials(token=token.strip())
+
+
 def session_credentials(request: Request) -> Credentials | None:
-    """The signed-in browser user's Google credentials, or None when not signed in."""
+    """The signed-in browser user's Google credentials, else the caller's Bearer token's."""
     data = request.session.get("credentials")
-    return creds_from_session(data) if data else None
+    if data:
+        return creds_from_session(data)
+    return bearer_credentials(request.headers.get("authorization", ""))
 
 
 SessionCredentials = Annotated[Credentials | None, Depends(session_credentials)]
@@ -505,12 +516,24 @@ def keep_active(users: list, active_emails: set) -> list:
     return [u for u in users if any(e and e.lower() in active_emails for e in u["emails"])]
 
 
+def sign_in_required(detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail, "login_url": "/login"}, status_code=401)
+
+
 @app.get("/api/users")
 def api_users(creds: SessionCredentials, active_only: bool = False):
     """The directory as JSON: every account, or with active_only=true only accounts
     that are neither suspended nor archived."""
     if creds is None:
-        return JSONResponse({"detail": "Not signed in", "login_url": "/login"}, status_code=401)
+        return sign_in_required("Not signed in")
+    try:
+        return directory_listing(creds, active_only)
+    except RefreshError:
+        return sign_in_required("Your Google sign-in has expired")
+
+
+def directory_listing(creds: Credentials, active_only: bool) -> dict | JSONResponse:
+    """The /api/users body for signed-in credentials, or the 403 saying why it was refused."""
     ok, users, source, err = get_directory_users(creds)
     if not ok:
         return users_error("The signed-in account could not list the directory", *err)
