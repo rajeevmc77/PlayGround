@@ -103,10 +103,20 @@ def creds_from_session(data: dict) -> Credentials:
     return Credentials(**data)
 
 
+def bearer_credentials(authorization: str) -> Credentials | None:
+    """Credentials for an `Authorization: Bearer <Google access token>` header value."""
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return Credentials(token=token.strip())
+
+
 def session_credentials(request: Request) -> Credentials | None:
-    """The signed-in browser user's Google credentials, or None when not signed in."""
+    """The signed-in browser user's Google credentials, else the caller's Bearer token's."""
     data = request.session.get("credentials")
-    return creds_from_session(data) if data else None
+    if data:
+        return creds_from_session(data)
+    return bearer_credentials(request.headers.get("authorization", ""))
 
 
 SessionCredentials = Annotated[Credentials | None, Depends(session_credentials)]
