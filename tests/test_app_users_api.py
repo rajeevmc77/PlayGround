@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httplib2
 import pytest
 from fastapi.testclient import TestClient
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 os.environ.setdefault("SESSION_SECRET", "test-secret")
@@ -330,3 +331,51 @@ def test_users_page_offers_the_active_only_switch(signed_in_client):
 
     assert '<a id="switch" href="/users?active_only=true">Show only active accounts</a>' in page
     assert "switchLink(location.search)" in page
+
+
+EXPIRED = {"detail": "Your Google sign-in has expired", "login_url": "/login"}
+
+
+def _expired(*_args, **_kwargs):
+    raise RefreshError("no refresh token")
+
+
+def test_api_users_expired_sign_in_while_listing_is_401(signed_in_client, monkeypatch):
+    client, _ = signed_in_client
+    monkeypatch.setattr(directory_app, "get_directory_users", _expired)
+
+    response = client.get("/api/users")
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED
+
+
+def test_api_users_expired_sign_in_during_the_status_lookup_is_401(signed_in_client, monkeypatch):
+    client, _ = signed_in_client
+    monkeypatch.setattr(directory_app, "fetch_active_emails", _expired)
+
+    response = client.get("/api/users?active_only=true")
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED
+
+
+class _ExpiredService:
+    """A Google API service whose every request fails to refresh its token."""
+
+    def people(self):
+        return self
+
+    def listDirectoryPeople(self, **_kwargs):
+        return SimpleNamespace(execute=_expired)
+
+
+def test_api_users_with_a_rejected_bearer_token_is_401(monkeypatch):
+    monkeypatch.setattr(directory_app, "build", lambda *_args, **_kwargs: _ExpiredService())
+
+    response = TestClient(directory_app.app).get(
+        "/api/users", headers={"Authorization": "Bearer stale"}
+    )
+
+    assert response.status_code == 401
+    assert response.json() == EXPIRED
