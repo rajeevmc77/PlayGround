@@ -87,8 +87,12 @@ def test_settings_from_env_and_port_from_url():
     assert settings.port == 9443
 
 
-def test_port_defaults_to_8443_when_the_url_names_none():
-    assert script.load_settings({"DIRECTORY_MCP_PUBLIC_URL": "https://localhost"}).port == 8443
+def test_a_public_url_without_a_port_is_refused():
+    with pytest.raises(script.SettingsError) as refused:
+        script.load_settings({"DIRECTORY_MCP_PUBLIC_URL": "https://localhost"})
+
+    assert "port is required" in str(refused.value)
+    assert "https://localhost:8443" in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -120,6 +124,63 @@ def test_unusable_public_url_is_refused(url):
     assert "hunter2" not in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    ("url", "used"),
+    [
+        ("http://localhost:8000/", "http://localhost:8000"),
+        ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
+        ("http://[::1]:8000", "http://[::1]:8000"),
+        ("http://localhost", "http://localhost"),
+        ("https://directory.example.com/app/", "https://directory.example.com/app"),
+    ],
+)
+def test_usable_app_url(url, used):
+    assert script.load_settings({"APP_BASE_URL": url}).app_base_url == used
+
+
+UNSAFE_APP_URLS = [
+    "",
+    "localhost:8000",
+    "ftp://localhost:8000",
+    "http://",
+    "https://",
+    "http://localhost.evil.io",
+    "http://localhost@evil.io",
+    "http://evil.io",
+    "http://192.168.1.10:8000",
+    "http://[::1]evil.io",
+    "http://[::1",
+    "http://localhost:notaport",
+    "http://localhost:70000",
+    "https://user:hunter2@directory.example.com",
+    "http://localhost:8000?a=1",
+    "http://localhost:8000?",
+    "http://localhost:8000#top",
+    "http://localhost:8000#",
+]
+
+
+@pytest.mark.parametrize("url", UNSAFE_APP_URLS)
+def test_unsafe_app_url_is_refused_without_quoting_it(url):
+    with pytest.raises(script.SettingsError) as refused:
+        script.load_settings({"APP_BASE_URL": url})
+
+    assert str(refused.value) == script.BAD_APP_URL
+
+
+def test_main_with_an_unsafe_app_url_returns_1(monkeypatch, cert_dir, credentials, capsys):
+    monkeypatch.setenv("APP_BASE_URL", "http://user:hunter2@evil.io")
+    serve = FakeServe()
+
+    status = script.main(_flags(cert_dir, credentials), serve=serve)
+
+    error = capsys.readouterr().err
+    assert status == 1
+    assert serve.calls == []
+    assert "APP_BASE_URL" in error
+    assert "hunter2" not in error and "evil.io" not in error
+
+
 @pytest.mark.parametrize("missing", ["localhost.pem", "localhost-key.pem"])
 def test_missing_certificate_message_names_mkcert(cert_dir, missing):
     (cert_dir / missing).unlink()
@@ -131,6 +192,8 @@ def test_missing_certificate_message_names_mkcert(cert_dir, missing):
         "localhost 127.0.0.1"
     ) in message
     assert f"mkdir -p {cert_dir}" in message
+    assert "mkcert -install" in message
+    assert "first time only" in message
 
 
 def test_no_certificate_message_when_both_files_exist(cert_dir):

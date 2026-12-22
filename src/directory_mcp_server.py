@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 import uvicorn
@@ -33,14 +33,19 @@ CERT_NAME = "localhost.pem"
 KEY_NAME = "localhost-key.pem"
 DEFAULT_PUBLIC_URL = "https://localhost:8443"
 DEFAULT_APP_URL = "http://localhost:8000"
-DEFAULT_PORT = 8443
 # Loopback only: the OAuth server's client registration is open to anyone who can reach it.
 BIND_HOST = "127.0.0.1"
 PUBLIC_HOSTS = ("localhost", "127.0.0.1")
+# As urlsplit names them: [::1] without its brackets.
+PLAIN_HTTP_HOSTS = ("localhost", "127.0.0.1", "::1")
 HTTP_TIMEOUT_SECONDS = 60
 BAD_PUBLIC_URL = (
-    "DIRECTORY_MCP_PUBLIC_URL must be https://localhost or https://127.0.0.1, "
-    "with an optional port and nothing after it."
+    "DIRECTORY_MCP_PUBLIC_URL must be https on localhost or 127.0.0.1; a port is required "
+    "(for example https://localhost:8443) and nothing may follow it."
+)
+BAD_APP_URL = (
+    "APP_BASE_URL must be an https URL, or http on localhost, 127.0.0.1 or [::1], "
+    "with no user name, query or fragment."
 )
 
 
@@ -63,7 +68,7 @@ def load_settings(env: Mapping[str, str]) -> Settings:
     public_url = env.get("DIRECTORY_MCP_PUBLIC_URL", DEFAULT_PUBLIC_URL).removesuffix("/")
     return Settings(
         public_url=public_url,
-        app_base_url=env.get("APP_BASE_URL", DEFAULT_APP_URL),
+        app_base_url=_checked_app_url(env.get("APP_BASE_URL", DEFAULT_APP_URL)),
         host=BIND_HOST,
         port=_public_port(public_url),
     )
@@ -71,19 +76,36 @@ def load_settings(env: Mapping[str, str]) -> Settings:
 
 def _public_port(public_url: str) -> int:
     """The port in `public_url`, after checking the whole of it is a loopback https origin."""
-    host, port = _host_and_port(public_url)
-    netloc = host if port is None else f"{host}:{port}"
-    if host not in PUBLIC_HOSTS or port == 0 or public_url != f"https://{netloc}":
+    parts, port = _split_url(public_url, BAD_PUBLIC_URL)
+    host = parts.hostname
+    if host not in PUBLIC_HOSTS or not port or public_url != f"https://{host}:{port}":
         raise SettingsError(BAD_PUBLIC_URL)
-    return port or DEFAULT_PORT
+    return port
 
 
-def _host_and_port(url: str) -> tuple[str | None, int | None]:
+def _checked_app_url(url: str) -> str:
+    """`url` less one trailing slash, if the user's Google token is safe to send there."""
+    app_url = url.removesuffix("/")
+    parts, _port = _split_url(app_url, BAD_APP_URL)
+    extras = "@" in parts.netloc or "?" in app_url or "#" in app_url
+    if extras or not _protects_the_token(parts):
+        raise SettingsError(BAD_APP_URL)
+    return app_url
+
+
+def _protects_the_token(parts: SplitResult) -> bool:
+    if parts.scheme == "https":
+        return bool(parts.hostname)
+    return parts.scheme == "http" and parts.hostname in PLAIN_HTTP_HOSTS
+
+
+def _split_url(url: str, problem: str) -> tuple[SplitResult, int | None]:
+    """The parts of `url` and its port; a SettingsError saying `problem` if it cannot be read."""
     try:
         parts = urlsplit(url)
-        return parts.hostname, parts.port
+        return parts, parts.port
     except ValueError:
-        raise SettingsError(BAD_PUBLIC_URL) from None
+        raise SettingsError(problem) from None
 
 
 def missing_certificate_message(cert_dir: Path) -> str | None:
@@ -92,6 +114,7 @@ def missing_certificate_message(cert_dir: Path) -> str | None:
         return None
     return (
         f"No TLS certificate in {cert_dir}. Create one with:\n"
+        "  mkcert -install  # first time only: makes this Mac trust mkcert's certificates\n"
         f"  mkdir -p {_quoted(cert_dir)}\n"
         f"  mkcert -cert-file {_quoted(cert)} -key-file {_quoted(key)} localhost 127.0.0.1"
     )

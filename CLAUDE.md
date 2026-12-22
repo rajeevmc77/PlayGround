@@ -159,15 +159,19 @@ and prints which path works and why.
    its own OAuth server, signing the user in through Google and calling the web app's
    `/api/users` with their Google token: Claude never talks to Google or receives a Google token,
    only this server's own. Tools: `list_directory_users`, `search_directory_users`,
-   `get_directory_user` (each takes `active_only`). Setup: `mkdir -p certs && mkcert -cert-file
+   `get_directory_user` (each takes `active_only`). Setup, in order: once per machine,
+   `brew install mkcert` and `mkcert -install` (asks for the Mac password; without it the browser
+   warns on `https://localhost:8443` during sign-in); `mkdir -p certs && mkcert -cert-file
    certs/localhost.pem -key-file certs/localhost-key.pem localhost 127.0.0.1` (plain `mkcert`
    would write `localhost+1.pem`; `certs/` is git-ignored); add the redirect URI
    `https://localhost:8443/oauth/google/callback` to the Web client of `credentials.json`; run the
-   web app (`source start.sh`) alongside `python src/directory_mcp_server.py`; start Claude with
-   `NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"` set; `claude mcp add --transport http
-   aot-directory https://localhost:8443/mcp`; sign in from `/mcp`. `DIRECTORY_MCP_PUBLIC_URL`
-   (https on localhost or 127.0.0.1; name the port) and `APP_BASE_URL` (default
-   `http://localhost:8000`) come from the environment. Everything is in memory, so a restart means
+   web app (`source start.sh`, which stays in the foreground) and, in a second terminal after
+   `source venv/bin/activate`, `python src/directory_mcp_server.py`; `claude mcp add --transport
+   http aot-directory https://localhost:8443/mcp`; start Claude with
+   `NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem"` set; sign in from `/mcp`.
+   `DIRECTORY_MCP_PUBLIC_URL` (https on localhost or 127.0.0.1, with a port) and `APP_BASE_URL`
+   (default `http://localhost:8000`; https, or http on loopback only, since it receives the
+   Google token) come from the environment. Everything is in memory, so a restart means
    signing in again. Client registration is open, so only loopback redirect URIs are accepted: do
    not loosen that without a per-client consent page or a browser-bound cookie. Replaying a used
    refresh token does not end the session - revisit before any hosting. uvicorn's access log stays
