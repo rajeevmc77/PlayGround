@@ -159,7 +159,8 @@ and prints which path works and why.
    its own OAuth server, signing the user in through Google and calling the web app's
    `/api/users` with their Google token: Claude never talks to Google or receives a Google token,
    only this server's own. Tools: `list_directory_users`, `search_directory_users`,
-   `get_directory_user` (each takes `active_only`). Setup, in order: once per machine,
+   `get_directory_user` (each takes `active_only`). Setup, in order:
+   `pip install -r requirements.txt` (for `mcp`); once per machine,
    `brew install mkcert` and `mkcert -install` (asks for the Mac password; without it the browser
    warns on `https://localhost:8443` during sign-in); `mkdir -p certs && mkcert -cert-file
    certs/localhost.pem -key-file certs/localhost-key.pem localhost 127.0.0.1` (plain `mkcert`

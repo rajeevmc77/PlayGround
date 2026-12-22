@@ -16,7 +16,8 @@ and reads the directory through the web app's `GET /api/users`.
   certificate (mkcert).
 - Its own OAuth 2.1 authorization server, discovered through
   `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, with
-  dynamic client registration, PKCE, token refresh and revocation - so `claude mcp add` plus a
+  dynamic client registration, PKCE, token refresh and revocation (only loopback redirect URIs
+  can be registered) - so `claude mcp add` plus a
   browser sign-in is all the client setup.
 - Sign-in delegated to Google: the MCP server's `/authorize` sends the user to Google, Google
   returns to the MCP server, and the MCP server issues its own tokens tied to that Google sign-in.
@@ -48,8 +49,8 @@ and reads the directory through the web app's `GET /api/users`.
 ### Pieces
 - **Web app `app.py`, changed:** `session_credentials` also accepts `Authorization: Bearer
   <token>` and turns it into Google `Credentials(token=...)`; the session cookie still works and
-  wins when both are present. Google itself rejects a bad or expired token, which `/api/users`
-  already reports as 403. No other change.
+  wins when both are present. Google itself rejects a bad or expired token; `/api/users`
+  answers 401 when the Google sign-in has expired. No other change.
 - **MCP server, new package `src/directory_mcp/`:**
   - `domain/` - user search and lookup by email over `/api/users` users (pure).
   - `directory_api.py` - async client for `GET {APP_BASE_URL}/api/users[?active_only=true]`
@@ -65,12 +66,14 @@ and reads the directory through the web app's `GET /api/users`.
 ### Sign-in flow
 1. Claude calls `/mcp` without a token → 401 with `WWW-Authenticate` pointing at
    `/.well-known/oauth-protected-resource`, which names the server itself as authorization server.
-2. Claude registers (`/register`), then opens `/authorize` (PKCE S256) in the browser.
+2. Claude registers (`/register`; every redirect URI must be http(s) on localhost, 127.0.0.1
+   or [::1]), then opens `/authorize` (PKCE S256) in the browser.
 3. `authorize()` remembers the request under a random `state` and redirects to Google
    (`hd=aot-technologies.com`, `access_type=offline`, `prompt=consent`, scopes `openid email`,
    `directory.readonly`, `admin.directory.user.readonly`).
 4. Google returns to `https://localhost:8443/oauth/google/callback`; the server exchanges the
-   code, refuses a signed-in email outside `aot-technologies.com`, stores the Google tokens
+   code, refuses an account unless Google's `hd` claim is `aot-technologies.com` and its email
+   is in that domain, stores the Google tokens
    against a new authorization code, and redirects to Claude's `redirect_uri` with `code` and
    the client's `state`.
 5. Claude exchanges the code at `/token` → MCP access token (1 hour) + refresh token; refresh
@@ -85,16 +88,20 @@ and reads the directory through the web app's `GET /api/users`.
 - `get_directory_user(email: str, active_only: bool = False)` - one user by any of their emails
   (case-insensitive), or "No directory user with email …".
 - Errors as tool errors in plain words: web app not reachable at `APP_BASE_URL` ("start it with
-  `source start.sh`"); `/api/users` 403 (with its reasons, e.g. active-only needs Admin SDK
+  `source start.sh`"); web app too slow to answer ("took too long to answer. Try again."); a
+  200 answer that is not a user list ("check that APP_BASE_URL points to it"); `/api/users` 403 (with its reasons, e.g. active-only needs Admin SDK
   access); Google sign-in revoked (sign in again from Claude's `/mcp`).
 
 ### Configuration and files
-- Environment (or `.env`): `DIRECTORY_MCP_PUBLIC_URL` (default `https://localhost:8443`),
-  `APP_BASE_URL` (default `http://localhost:8000`).
+- Environment only (no `.env`): `DIRECTORY_MCP_PUBLIC_URL` (default `https://localhost:8443`;
+  https on localhost or 127.0.0.1, port required) and `APP_BASE_URL` (default
+  `http://localhost:8000`; https, or http on loopback only). Loopback requests never go
+  through a proxy.
 - Google OAuth client: the existing Web client in `credentials.json`, with one more authorized
   redirect URI added in Google Cloud Console: `https://localhost:8443/oauth/google/callback`.
 - Certificate: `certs/localhost.pem` and `certs/localhost-key.pem` from
-  `mkcert localhost 127.0.0.1` (folder git-ignored).
+  `mkcert -cert-file certs/localhost.pem -key-file certs/localhost-key.pem localhost 127.0.0.1`
+  (folder git-ignored), after `mkcert -install` once per machine.
 - New dependency: `mcp==2.4.0`; `httpx` (already present) for the async calls.
 
 ### Client setup (Claude Code, this Mac)
